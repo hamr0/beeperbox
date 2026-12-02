@@ -1379,3 +1379,110 @@ test('webhook waiting: non-network errors (HTTP status, malformed cursor) keep l
   assert.equal(h.logs.filter((l) => /seed failed: beeper api 503/.test(l)).length, 2);
   assert.ok(h.logs.every((l) => !/waiting for Beeper|reachable/.test(l)));
 });
+
+// ── send_message keep_unread (#48) + Chat.marked_unread ───────────
+// Records every Beeper call as "METHOD path" so ordering/absence is assertable.
+function stubKeepUnread({ chat, getFails = false, unreadFails = false }) {
+  const calls = [];
+  global.fetch = async (url, init = {}) => {
+    const u = String(url).replace(/^https?:\/\/[^/]+/, '');
+    const method = init.method || 'GET';
+    calls.push({ key: `${method} ${u}`, body: init.body });
+    const ok = (body) => ({ ok: true, status: 200, text: async () => JSON.stringify(body) });
+    if (u.includes('/v1/accounts')) return ok([acct('matrix', 'Beeper')]);
+    if (method === 'POST' && u.endsWith('/messages')) return ok({ chatID: 'c1', pendingMessageID: 'p1' });
+    if (method === 'GET' && u.endsWith('/messages/p1')) return ok({ id: 'final1' });
+    if (method === 'POST' && u.endsWith('/unread')) {
+      return unreadFails ? { ok: false, status: 500, text: async () => 'boom' } : ok({});
+    }
+    if (method === 'GET' && /\/v1\/chats\/c1$/.test(u)) {
+      return getFails ? { ok: false, status: 503, text: async () => 'down' } : ok(chat);
+    }
+    return ok({});
+  };
+  return calls;
+}
+const withLedger = async (fn) => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'bbx-ku-')), 'ledger.json');
+  process.env.BEEPERBOX_SENT_LEDGER = file; S._resetLedger();
+  try { await fn(); } finally {
+    global.fetch = REAL_FETCH; delete process.env.BEEPERBOX_SENT_LEDGER; S._resetLedger(); S._resetAccountCache();
+  }
+};
+const keys = (calls) => calls.map((c) => c.key.replace('/v1/chats/c1', 'C'));
+
+test('send_message without keep_unread: no pre-GET, no /unread, no extra result fields', () => withLedger(async () => {
+  const calls = stubKeepUnread({ chat: { id: 'c1', unreadCount: 3 } });
+  const r = await S.callTool('send_message', { chat_id: 'c1', text: 'hi' });
+  assert.deepEqual(keys(calls), ['POST C/messages', 'GET C/messages/p1']);
+  assert.ok(!('kept_unread' in r) && !('keep_unread_warning' in r));
+  assert.equal(r.message_id, 'final1');
+}));
+
+test('send_message keep_unread:true on an unread chat: GET, send, POST /unread {} in order; kept_unread true', () => withLedger(async () => {
+  const calls = stubKeepUnread({ chat: { id: 'c1', unreadCount: 2 } });
+  const r = await S.callTool('send_message', { chat_id: 'c1', text: 'hi', keep_unread: true });
+  const k = keys(calls);
+  assert.equal(k[0], 'GET C');
+  assert.equal(k[1], 'POST C/messages');
+  assert.equal(k[k.length - 1], 'POST C/unread');
+  assert.equal(calls[calls.length - 1].body, '{}');
+  assert.equal(r.kept_unread, true);
+  assert.ok(!('keep_unread_warning' in r));
+}));
+
+test('send_message keep_unread:true on a manually-flagged chat (unreadCount 0, isMarkedUnread) re-flags', () => withLedger(async () => {
+  const calls = stubKeepUnread({ chat: { id: 'c1', unreadCount: 0, isMarkedUnread: true } });
+  const r = await S.callTool('send_message', { chat_id: 'c1', text: 'hi', keep_unread: true });
+  assert.equal(r.kept_unread, true);
+  assert.ok(keys(calls).includes('POST C/unread'));
+}));
+
+test('send_message keep_unread:true on a read chat: no /unread call, kept_unread false, no warning', () => withLedger(async () => {
+  const calls = stubKeepUnread({ chat: { id: 'c1', unreadCount: 0, isMarkedUnread: false } });
+  const r = await S.callTool('send_message', { chat_id: 'c1', text: 'hi', keep_unread: true });
+  assert.ok(!keys(calls).includes('POST C/unread'));
+  assert.equal(r.kept_unread, false);
+  assert.ok(!('keep_unread_warning' in r));
+}));
+
+test('send_message keep_unread: /unread failure never throws or resends; one send call; warning set', () => withLedger(async () => {
+  const calls = stubKeepUnread({ chat: { id: 'c1', unreadCount: 1 }, unreadFails: true });
+  const r = await S.callTool('send_message', { chat_id: 'c1', text: 'hi', keep_unread: true });
+  assert.equal(keys(calls).filter((x) => x === 'POST C/messages').length, 1);
+  assert.equal(keys(calls).filter((x) => x === 'POST C/unread').length, 1);
+  assert.equal(r.message_id, 'final1');
+  assert.equal(r.status, 'sent');
+  assert.equal(r.kept_unread, false);
+  assert.match(r.keep_unread_warning, /500/);
+}));
+
+test('send_message keep_unread: pre-send GET failure still sends; kept_unread false + warning; no /unread', () => withLedger(async () => {
+  const calls = stubKeepUnread({ chat: {}, getFails: true });
+  const r = await S.callTool('send_message', { chat_id: 'c1', text: 'hi', keep_unread: true });
+  assert.equal(keys(calls).filter((x) => x === 'POST C/messages').length, 1);
+  assert.ok(!keys(calls).includes('POST C/unread'));
+  assert.equal(r.status, 'sent');
+  assert.equal(r.kept_unread, false);
+  assert.match(r.keep_unread_warning, /503/);
+}));
+
+test('normalizeChat: marked_unread maps raw.isMarkedUnread, false when missing', () => {
+  assert.equal(S.normalizeChat({ id: 'a', isMarkedUnread: true }, {}).marked_unread, true);
+  assert.equal(S.normalizeChat({ id: 'a', isMarkedUnread: false }, {}).marked_unread, false);
+  assert.equal(S.normalizeChat({ id: 'a' }, {}).marked_unread, false);
+});
+
+test('list_unread includes a chat with unreadCount 0 but isMarkedUnread, excludes plain read chats', async () => {
+  S._resetAccountCache();
+  const state = { chats: [
+    { id: 'flag', title: 'f', accountID: 'matrix', unreadCount: 0, isMarkedUnread: true },
+    { id: 'read', title: 'r', accountID: 'matrix', unreadCount: 0 },
+    { id: 'cnt', title: 'c', accountID: 'matrix', unreadCount: 2 },
+  ], msgs: {} };
+  stubBeeper(state);
+  try {
+    const out = await S.callTool('list_unread', {});
+    assert.deepEqual(out.map((c) => c.id).sort(), ['cnt', 'flag']);
+  } finally { global.fetch = REAL_FETCH; S._resetAccountCache(); }
+});

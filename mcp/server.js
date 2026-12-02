@@ -384,6 +384,7 @@ function normalizeAccount(a) {
 //   participants  → { items: [{isSelf}], total: N }
 //   lastActivity  → ISO timestamp
 //   unreadCount   → integer
+//   isMarkedUnread → boolean (manual "mark as unread" flag; absent → false)
 
 // ─── message normalizer ───────────────────────────────────────────
 // Map Beeper's raw message object into the second canonical shape
@@ -463,6 +464,7 @@ function normalizeChat(raw, accounts) {
     is_note_to_self: isNoteToSelf,
     last_message_at: raw.lastActivity || null,
     unread_count: raw.unreadCount || 0,
+    marked_unread: raw.isMarkedUnread === true,
   };
 }
 
@@ -823,7 +825,7 @@ const TOOLS = [
   },
   {
     name: 'send_message',
-    description: 'Send a text message to a chat. The headline write operation. Use this to reply to a customer, send a notification, or initiate a conversation. The chat must already exist (use a chat_id from list_inbox / list_unread / search_messages / get_chat). Markdown is supported in the text. To reply specifically to one message rather than just adding to the conversation, pass reply_to_message_id. Returns the new message ID for downstream operations like react_to_message.',
+    description: 'Send a text message to a chat. The headline write operation. Use this to reply to a customer, send a notification, or initiate a conversation. The chat must already exist (use a chat_id from list_inbox / list_unread / search_messages / get_chat). Markdown is supported in the text. To reply specifically to one message rather than just adding to the conversation, pass reply_to_message_id. Returns the new message ID for downstream operations like react_to_message. Pass keep_unread:true to keep the chat showing unread in Beeper if it was unread before this send (a send otherwise marks the chat read); the exact unread divider cannot be restored (Beeper limitation).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -831,6 +833,7 @@ const TOOLS = [
         text: { type: 'string', description: 'The message body. Markdown supported.', minLength: 1 },
         reply_to_message_id: { type: 'string', description: 'Optional. Pass a message_id to send this as a reply to that specific message instead of as a new conversation entry.' },
         client_tag: { type: 'string', description: 'Optional idempotency/echo tag. Recorded against this send and echoed back on the message as `client_tag` when it reappears in poll_messages / read_chat (where it is also marked source:"api"), so an agent can recognize and skip its own programmatic sends.' },
+        keep_unread: { type: 'boolean', description: 'Optional (default false). If the chat is unread before the send, re-flag it unread afterwards. Result adds kept_unread (true only when re-flagged) and, on failure, keep_unread_warning. Never fails the send.', default: false },
       },
       required: ['chat_id', 'text'],
       additionalProperties: false,
@@ -852,7 +855,7 @@ const TOOLS = [
   },
   {
     name: 'list_unread',
-    description: 'List chats that have one or more unread messages. Same Chat schema as list_inbox, filtered to only chats where unread_count > 0. Use this as the primary "what needs my attention right now?" tool — agents typically call this first to triage, then read_chat on each result to fetch the actual unread messages.',
+    description: 'List chats that have one or more unread messages. Same Chat schema as list_inbox, filtered to only chats where unread_count > 0 or marked_unread is true (manually flagged unread, e.g. via send_message keep_unread). Use this as the primary "what needs my attention right now?" tool — agents typically call this first to triage, then read_chat on each result to fetch the actual unread messages.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1091,6 +1094,18 @@ async function callTool(name, args) {
       if (!args.text) throw rpcError(-32602, 'send_message requires text');
       const body = { text: args.text };
       if (args.reply_to_message_id) body.replyToMessageID = args.reply_to_message_id;
+      // keep_unread: remember whether the chat was unread BEFORE the send
+      // (a send moves Beeper's read marker). A failed look-up never blocks the send.
+      let wasUnread = false;
+      let keepWarning = null;
+      if (args.keep_unread === true) {
+        try {
+          const before = await beeperFetch(`/v1/chats/${encodeURIComponent(args.chat_id)}`);
+          wasUnread = (before?.unreadCount || 0) > 0 || before?.isMarkedUnread === true;
+        } catch (e) {
+          keepWarning = `could not read chat state before send: ${e.message}`;
+        }
+      }
       const sent = await beeperFetch(
         `/v1/chats/${encodeURIComponent(args.chat_id)}/messages`,
         { method: 'POST', body },
@@ -1104,7 +1119,7 @@ async function callTool(name, args) {
       // read-back by exact id, not fragile text. Best-effort — null on timeout.
       const finalID = await resolveSentId(chatID, pendingID);
       if (finalID) addResolvedId(entry, finalID);
-      return {
+      const result = {
         chat_id: chatID,
         message_id: finalID || pendingID,
         pending_message_id: pendingID,
@@ -1112,6 +1127,21 @@ async function callTool(name, args) {
         client_tag: args.client_tag || null,
         status: 'sent',
       };
+      if (args.keep_unread === true) {
+        let kept = false;
+        if (wasUnread) {
+          // Best-effort, once: the send already happened, so never throw/retry/resend.
+          try {
+            await beeperFetch(`/v1/chats/${encodeURIComponent(chatID)}/unread`, { method: 'POST', body: {} });
+            kept = true;
+          } catch (e) {
+            keepWarning = `could not re-flag chat unread: ${e.message}`;
+          }
+        }
+        result.kept_unread = kept;
+        if (keepWarning) result.keep_unread_warning = keepWarning;
+      }
+      return result;
     }
 
     case 'react_to_message': {
@@ -1136,7 +1166,7 @@ async function callTool(name, args) {
       const list = raw.items || raw.chats || (Array.isArray(raw) ? raw : []);
       return list
         .map((c) => normalizeChat(c, accounts))
-        .filter((c) => !c.is_note_to_self && c.unread_count > 0)
+        .filter((c) => !c.is_note_to_self && (c.unread_count > 0 || c.marked_unread))
         .slice(0, limit);
     }
 
@@ -1668,6 +1698,8 @@ module.exports = {
   // Parity surface — lite mode and the container run THIS file, so asserting the
   // version + tool names here is what guarantees the two builds can't drift.
   VERSION,
+  callTool,
+  normalizeChat,
   TOOL_NAMES: TOOLS.map((t) => t.name),
   BIND_ADDR,
   ledgerPath,
