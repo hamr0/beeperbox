@@ -1638,6 +1638,18 @@ test('list_unread includes a Beeper-read chat that is agent-unread, with the cou
   assert.equal(out[0].unread_count, 0);
 }));
 
+test('list envelope unwrap: items / chats key / bare array all list the chat; unknown shape lists nothing', () => withLedger(async () => {
+  const c = chatRaw();
+  for (const [shape, want] of [[{ items: [c] }, 1], [{ chats: [c] }, 1], [[c], 1], [{ other: [c] }, 0]]) {
+    global.fetch = async (url) => {
+      const u = String(url);
+      const body = u.includes('/v1/accounts') ? [acct('matrix', 'Beeper')] : shape;
+      return { ok: true, status: 200, text: async () => JSON.stringify(body) };
+    };
+    assert.equal((await S.callTool('list_inbox', {})).length, want);
+  }
+}));
+
 test('list_inbox does not carry agent_unread_count', () => withLedger(async () => {
   stubAgent({ chats: [chatRaw()], msgs: {} });
   const out = await S.callTool('list_inbox', {});

@@ -282,6 +282,13 @@ function networkSlug(label) {
 let accountCache = null;
 let noteToSelfChatID = null;
 
+// Beeper list endpoints answer {items:[...]}, a per-resource key ({chats:[...]} /
+// {messages:[...]}) or a bare array; anything else is an empty list. `raw` is
+// never null here (beeperFetch always returns parsed JSON), so no `?.`.
+function unwrapList(raw, key) {
+  return raw.items || raw[key] || (Array.isArray(raw) ? raw : []);
+}
+
 async function getNoteToSelfChatID() {
   if (noteToSelfChatID) return noteToSelfChatID;
   // The "single participant who is self" heuristic also matches each platform's
@@ -294,7 +301,7 @@ async function getNoteToSelfChatID() {
     getAccountMap(),
     beeperFetch('/v1/chats?limit=100'),
   ]);
-  const list = raw.items || raw.chats || (Array.isArray(raw) ? raw : []);
+  const list = unwrapList(raw, 'chats');
   let fallback = null;
   for (const c of list) {
     const participants = c.participants?.items || [];
@@ -912,7 +919,7 @@ async function pollMessages(args) {
     chats = [normalizeChat(raw, accounts)];
   } else {
     const raw = await beeperFetch('/v1/chats?limit=100');
-    const list = raw.items || raw.chats || (Array.isArray(raw) ? raw : []);
+    const list = unwrapList(raw, 'chats');
     chats = list.map((c) => normalizeChat(c, accounts));
   }
 
@@ -940,7 +947,7 @@ async function pollMessages(args) {
     for (const c of chats) {
       if (c.last_message_at !== maxTs) continue;
       const msgRaw = await beeperFetch(`/v1/chats/${encodeURIComponent(c.id)}/messages?limit=${fetchLimit}`);
-      const mlist = msgRaw.items || msgRaw.messages || (Array.isArray(msgRaw) ? msgRaw : []);
+      const mlist = unwrapList(msgRaw, 'messages');
       for (const m of mlist.map((x) => normalizeMessage(x, c))) {
         if (m.timestamp === maxTs) ids.push(String(m.id));
       }
@@ -958,7 +965,7 @@ async function pollMessages(args) {
   const gaps = [];
   for (const c of candidates) {
     const msgRaw = await beeperFetch(`/v1/chats/${encodeURIComponent(c.id)}/messages?limit=${fetchLimit}`);
-    const mlist = msgRaw.items || msgRaw.messages || (Array.isArray(msgRaw) ? msgRaw : []);
+    const mlist = unwrapList(msgRaw, 'messages');
     let allAfter = mlist.length > 0;
     for (const m of mlist.map((x) => normalizeMessage(x, c))) {
       if (isAfterCursor(m, cur)) fresh.push(m);
@@ -1071,7 +1078,7 @@ async function agentUnreadFor(raw, opts) {
   }
   try {
     const msgRaw = await beeperFetch(`/v1/chats/${encodeURIComponent(raw.id)}/messages?limit=${AGENT_UNREAD_PAGE}`);
-    const list = msgRaw.items || msgRaw.messages || (Array.isArray(msgRaw) ? msgRaw : []);
+    const list = unwrapList(msgRaw, 'messages');
     let count = 0;
     let allNewer = list.length > 0;
     for (const m of list) {
@@ -1134,7 +1141,7 @@ async function callTool(name, args) {
         beeperFetch(`/v1/chats/${encodeURIComponent(args.chat_id)}/messages?limit=${Math.max(limit, 25)}`),
       ]);
       const chat = normalizeChat(chatRaw, accounts);
-      const list = msgRaw.items || msgRaw.messages || (Array.isArray(msgRaw) ? msgRaw : []);
+      const list = unwrapList(msgRaw, 'messages');
       // Beeper returns newest first; reverse so oldest comes first within the page
       // (more natural for an LLM building a conversation thread).
       const page = list.slice(0, limit);
@@ -1167,7 +1174,7 @@ async function callTool(name, args) {
         getAccountMap(),
         beeperFetch(`/v1/chats?limit=${Math.max(limit, 25)}`),
       ]);
-      const list = raw.items || raw.chats || (Array.isArray(raw) ? raw : []);
+      const list = unwrapList(raw, 'chats');
       return list
         .map((c) => normalizeChat(c, accounts))
         .filter((c) => !c.is_note_to_self)
@@ -1302,7 +1309,7 @@ async function callTool(name, args) {
         getAccountMap(),
         beeperFetch(`/v1/chats?limit=100`),
       ]);
-      const list = raw.items || raw.chats || (Array.isArray(raw) ? raw : []);
+      const list = unwrapList(raw, 'chats');
       // Agent counts only for the chats in this page (bounded), sequentially.
       // Seeding writes are deferred and flushed once at the end.
       const out = [];
