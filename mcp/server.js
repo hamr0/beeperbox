@@ -667,7 +667,7 @@ function addResolvedId(entry, finalID) {
 // its id differs from the pending one. Returns the final id, or null if it
 // never swapped within the retry budget (caller keeps the pending id + text
 // fallback). Never throws — a degraded echo-guard must never fail a send.
-async function resolveSentId(chatID, pendingMessageID) {
+async function resolveSentId(chatID, pendingMessageID, out) {
   const pend = pendingMessageID ? String(pendingMessageID) : '';
   if (!pend || !chatID || RESOLVE_RETRIES <= 0) return null;
   for (let attempt = 0; attempt < RESOLVE_RETRIES; attempt++) {
@@ -680,7 +680,10 @@ async function resolveSentId(chatID, pendingMessageID) {
       // list/other response would let us read an arbitrary message's id and
       // store the WRONG final id, which would mis-tag an unrelated read-back.
       const id = m && m.id != null ? String(m.id) : null;
-      if (id && id !== pend) return id; // swapped to the real bridge id
+      if (id && id !== pend) {
+        if (out && isSortKey(m.sortKey)) out.sortKey = m.sortKey; // for the agent position
+        return id; // swapped to the real bridge id
+      }
     } catch { /* not acked yet, timed out, or transient — retry */ }
     if (attempt < RESOLVE_RETRIES - 1 && RESOLVE_DELAY_MS > 0) {
       await new Promise((r) => setTimeout(r, RESOLVE_DELAY_MS));
@@ -750,7 +753,7 @@ const TOOLS = [
   },
   {
     name: 'get_chat',
-    description: 'Fetch metadata for one specific chat by ID. Returns the same Chat schema as list_inbox so the caller does not need to learn a second shape. Use this when you have a chat ID from a previous call (e.g. from list_inbox or search_messages) and need its current state — most often to check unread_count, last_message_at, or title before replying.',
+    description: 'Fetch metadata for one specific chat by ID. Returns the same Chat schema as list_inbox so the caller does not need to learn a second shape. Use this when you have a chat ID from a previous call (e.g. from list_inbox or search_messages) and need its current state — most often to check unread_count, last_message_at, or title before replying. Also carries agent_unread_count: your own unread count for this chat (messages from others since you last read_chat\'d or sent), independent of the human\'s Beeper read state; agent_unread_capped:true means the count is a lower bound.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -855,7 +858,7 @@ const TOOLS = [
   },
   {
     name: 'list_unread',
-    description: 'List chats that have one or more unread messages. Same Chat schema as list_inbox, filtered to only chats where unread_count > 0 or marked_unread is true (manually flagged unread, e.g. via send_message keep_unread). Use this as the primary "what needs my attention right now?" tool — agents typically call this first to triage, then read_chat on each result to fetch the actual unread messages.',
+    description: 'List chats that have one or more unread messages. Same Chat schema as list_inbox, filtered to only chats where unread_count > 0 or marked_unread is true (manually flagged unread, e.g. via send_message keep_unread), or agent_unread_count > 0 (your own unread count — set by read_chat/send_message, independent of the human\'s Beeper read state; shown on each result). Use this as the primary "what needs my attention right now?" tool — agents typically call this first to triage, then read_chat on each result to fetch the actual unread messages.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -977,6 +980,125 @@ async function pollMessages(args) {
   return out;
 }
 
+// ─── agent unread positions ───────────────────────────────────────
+// The agent's own read state, independent of the human's Beeper read marker:
+// ONE position per chat (a Beeper message sortKey), never a counter. Counts are
+// computed on demand from Beeper's messages. Stored beside the sent-ledger as
+// { "<chatID>": "<sortKey>" }. sortKeys are digit strings of varying length, so
+// they are compared numerically (BigInt), never as strings. A position only
+// ever moves forward.
+function positionsPath() {
+  return path.join(path.dirname(ledgerPath()), 'agent-positions.json');
+}
+
+const AGENT_UNREAD_PAGE = 50;
+const isSortKey = (v) => typeof v === 'string' && /^\d+$/.test(v);
+const sortKeyGt = (a, b) => BigInt(a) > BigInt(b);
+
+let positions = null;
+let positionsPersistWarned = false;
+
+function positionsLog(m) { process.stderr.write(`[beeperbox-mcp] agent-positions: ${m}\n`); }
+
+function loadPositions() {
+  if (positions) return positions;
+  positions = {};
+  const file = positionsPath();
+  let raw;
+  try { raw = fs.readFileSync(file, 'utf8'); } catch (e) {
+    if (e.code !== 'ENOENT') {
+      positionsLog(`${file} unreadable (${e.code || e.message}); ${moveAside(file, 'unreadable')}; starting empty`);
+    }
+    return positions;
+  }
+  let j;
+  let reason = null;
+  try { j = JSON.parse(raw); } catch (e) { reason = `not valid JSON (${e.message})`; }
+  if (!reason && (!j || typeof j !== 'object' || Array.isArray(j))) reason = 'not a JSON object';
+  if (!reason && !Object.values(j).every(isSortKey)) reason = 'a position is not a digit-string sortKey';
+  if (reason) {
+    positionsLog(`${file} is corrupt (${reason}); ${moveAside(file, 'corrupt')}; starting empty`);
+    return positions;
+  }
+  positions = j;
+  return positions;
+}
+
+function persistPositions() {
+  try {
+    const file = positionsPath();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(positions), { mode: 0o600 });
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    // Best-effort: a position that fails to persist must never fail a tool call.
+    if (!positionsPersistWarned) {
+      positionsPersistWarned = true;
+      positionsLog(`persist failed (${e.code || e.message}) — positions are in-memory only for this run`);
+    }
+  }
+}
+
+// Move a chat's position forward to `sortKey`; ignores invalid keys and any
+// key not strictly newer than the stored one. Returns true if it moved.
+function advancePosition(chatID, sortKey) {
+  if (!chatID || !isSortKey(sortKey)) return false;
+  const pos = loadPositions();
+  if (pos[chatID] !== undefined && !sortKeyGt(sortKey, pos[chatID])) return false;
+  pos[chatID] = sortKey;
+  persistPositions();
+  return true;
+}
+
+// Agent unread for one RAW chat: messages with !isSender and sortKey > position.
+// No stored position → seed from Beeper's lastReadMessageSortKey (so the agent
+// starts equal to Beeper); if that is missing, fall back to Beeper's unread count
+// for this call and store nothing. Returns { count, capped } or null on failure.
+async function agentUnreadFor(raw) {
+  const pos = loadPositions();
+  let position = pos[raw.id];
+  if (position === undefined) {
+    if (!isSortKey(raw.lastReadMessageSortKey)) return { count: raw.unreadCount || 0, capped: false };
+    advancePosition(raw.id, raw.lastReadMessageSortKey);
+    position = raw.lastReadMessageSortKey;
+  }
+  // The raw chat's `preview` is its newest message: nothing newer than the
+  // position means nothing to count, so skip the fetch.
+  if (isSortKey(raw.preview?.sortKey) && !sortKeyGt(raw.preview.sortKey, position)) {
+    return { count: 0, capped: false };
+  }
+  try {
+    const msgRaw = await beeperFetch(`/v1/chats/${encodeURIComponent(raw.id)}/messages?limit=${AGENT_UNREAD_PAGE}`);
+    const list = msgRaw.items || msgRaw.messages || (Array.isArray(msgRaw) ? msgRaw : []);
+    let count = 0;
+    let allNewer = list.length > 0;
+    for (const m of list) {
+      const newer = isSortKey(m.sortKey) && sortKeyGt(m.sortKey, position);
+      if (newer && !m.isSender) count++;
+      if (!newer) allNewer = false;
+    }
+    // Every fetched message is newer than the position and Beeper has more
+    // (or the page is full): older unread messages may exist beyond the page.
+    const capped = allNewer && (list.length >= AGENT_UNREAD_PAGE || msgRaw.hasMore === true);
+    return { count, capped };
+  } catch (e) {
+    positionsLog(`unread count for ${raw.id} failed (${e.message})`);
+    return null;
+  }
+}
+
+// Attach agent_unread_count (+ agent_unread_capped only when true) to a
+// normalized chat. Note-to-self is excluded; a failed count omits the field.
+async function withAgentUnread(chat, raw) {
+  if (chat.is_note_to_self) return chat;
+  const r = await agentUnreadFor(raw);
+  if (!r) return chat;
+  chat.agent_unread_count = r.count;
+  if (r.capped) chat.agent_unread_capped = true;
+  return chat;
+}
+
 async function callTool(name, args) {
   switch (name) {
     case 'list_accounts': {
@@ -997,7 +1119,7 @@ async function callTool(name, args) {
         getAccountMap(),
         beeperFetch(`/v1/chats/${encodeURIComponent(args.chat_id)}`),
       ]);
-      return normalizeChat(raw, accounts);
+      return withAgentUnread(normalizeChat(raw, accounts), raw);
     }
 
     case 'read_chat': {
@@ -1014,7 +1136,15 @@ async function callTool(name, args) {
       const list = msgRaw.items || msgRaw.messages || (Array.isArray(msgRaw) ? msgRaw : []);
       // Beeper returns newest first; reverse so oldest comes first within the page
       // (more natural for an LLM building a conversation thread).
-      const msgs = list.slice(0, limit).map((m) => normalizeMessage(m, chat)).reverse();
+      const page = list.slice(0, limit);
+      const msgs = page.map((m) => normalizeMessage(m, chat)).reverse();
+      // Agent position: read_chat always fetches the newest page, so reading it
+      // moves the agent's position to the newest message returned.
+      let newest = null;
+      for (const m of page) {
+        if (isSortKey(m.sortKey) && (newest === null || sortKeyGt(m.sortKey, newest))) newest = m.sortKey;
+      }
+      if (newest !== null) advancePosition(args.chat_id, newest);
       return applyEchoTags(msgs, Date.now());
     }
 
@@ -1117,8 +1247,16 @@ async function callTool(name, args) {
       const entry = recordSent({ chat_id: chatID, sent_id: pendingID, text: args.text, client_tag: args.client_tag });
       // Resolve the pending id to the final bridge id so the guard matches the
       // read-back by exact id, not fragile text. Best-effort — null on timeout.
-      const finalID = await resolveSentId(chatID, pendingID);
+      const resolved = {};
+      const finalID = await resolveSentId(chatID, pendingID, resolved);
       if (finalID) addResolvedId(entry, finalID);
+      // Agent position: a send moves it to the sent message (Beeper moves its own
+      // marker the same way). Best-effort — never fails the send.
+      try {
+        let sk = resolved.sortKey;
+        if (!sk) sk = (await beeperFetch(`/v1/chats/${encodeURIComponent(chatID)}`))?.lastReadMessageSortKey;
+        advancePosition(chatID, sk);
+      } catch { /* position stays where it was */ }
       const result = {
         chat_id: chatID,
         message_id: finalID || pendingID,
@@ -1164,10 +1302,16 @@ async function callTool(name, args) {
         beeperFetch(`/v1/chats?limit=100`),
       ]);
       const list = raw.items || raw.chats || (Array.isArray(raw) ? raw : []);
-      return list
-        .map((c) => normalizeChat(c, accounts))
-        .filter((c) => !c.is_note_to_self && (c.unread_count > 0 || c.marked_unread))
-        .slice(0, limit);
+      // Agent counts only for the chats in this page (bounded), sequentially.
+      const out = [];
+      for (const rawChat of list) {
+        const c = normalizeChat(rawChat, accounts);
+        if (c.is_note_to_self) continue;
+        await withAgentUnread(c, rawChat);
+        if (c.unread_count > 0 || c.marked_unread || c.agent_unread_count > 0) out.push(c);
+        if (out.length >= limit) break;
+      }
+      return out;
     }
 
     case 'poll_messages':
@@ -1726,7 +1870,10 @@ module.exports = {
   addResolvedId,
   loadLedger,
   // test hook: drop the in-memory ledger so a test can re-load from a fresh path
-  _resetLedger: () => { ledger = null; ledgerPersistWarned = false; },
+  _resetLedger: () => { ledger = null; ledgerPersistWarned = false; positions = null; positionsPersistWarned = false; },
+  positionsPath,
+  loadPositions,
+  advancePosition,
   // account-map cache surface (resilience): the map + its TTL/empty-cache rules.
   getAccountMap,
   _resetAccountCache: () => { accountCache = null; },
