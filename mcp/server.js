@@ -828,7 +828,7 @@ const TOOLS = [
   },
   {
     name: 'send_message',
-    description: 'Send a text message to a chat. The headline write operation. Use this to reply to a customer, send a notification, or initiate a conversation. The chat must already exist (use a chat_id from list_inbox / list_unread / search_messages / get_chat). Markdown is supported in the text. To reply specifically to one message rather than just adding to the conversation, pass reply_to_message_id. Returns the new message ID for downstream operations like react_to_message. Pass keep_unread:true to keep the chat showing unread in Beeper if it was unread before this send (a send otherwise marks the chat read); the exact unread divider cannot be restored (Beeper limitation).',
+    description: 'Send a text message to a chat. The headline write operation. Use this to reply to a customer, send a notification, or initiate a conversation. The chat must already exist (use a chat_id from list_inbox / list_unread / search_messages / get_chat). Markdown is supported in the text. To reply specifically to one message rather than just adding to the conversation, pass reply_to_message_id. Returns the new message ID for downstream operations like react_to_message. Pass keep_unread:true to keep the chat showing unread in Beeper if it was unread before this send (a send otherwise marks the chat read); the exact unread divider cannot be restored (Beeper limitation). A send also moves your own agent_unread_count position to the sent message, so messages that arrived since your last read_chat stop counting as unread for you; read_chat first if you need them.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1024,13 +1024,18 @@ function loadPositions() {
   return positions;
 }
 
+// Write-tmp-then-rename (mode 0600), creating the parent dir. Throws on failure;
+// each caller decides how to degrade.
+function writeJsonAtomic(file, obj) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(obj), { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+
 function persistPositions() {
   try {
-    const file = positionsPath();
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(positions), { mode: 0o600 });
-    fs.renameSync(tmp, file);
+    writeJsonAtomic(positionsPath(), positions);
   } catch (e) {
     // Best-effort: a position that fails to persist must never fail a tool call.
     if (!positionsPersistWarned) {
@@ -1789,10 +1794,7 @@ function loadWebhookState(file, log) {
 
 function saveWebhookState(file, s, log) {
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ cursor: s.cursor, pending: s.pending }), { mode: 0o600 });
-    fs.renameSync(tmp, file);
+    writeJsonAtomic(file, { cursor: s.cursor, pending: s.pending });
   } catch (e) { log(`state persist failed (${e.code || e.message})`); }
 }
 
