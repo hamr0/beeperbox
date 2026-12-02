@@ -508,7 +508,7 @@ beeperbox exposes 12 semantic tools over Model Context Protocol on two interchan
 | `list_unread` | — | Array of `Chat` (unread only) | "What needs my attention?" — primary inbox check |
 | `poll_messages` | — | `{cursor, messages: Message[], has_more}` | Watch loop: "what's new since I last looked?" — passive, restart-resumable, echo-guarded |
 | `get_chat` | `chat_id` | `Chat` | Refresh one chat's state before replying |
-| `read_chat` | `chat_id` | Array of `Message` (oldest first) | Pull conversation context for the LLM to reason about (also moves your `agent_unread_count` position for that chat) |
+| `read_chat` | `chat_id` | Array of `Message` (oldest first) | Pull conversation context for the LLM to reason about (marks the chat read for your `agent_unread_count` up to the newest message, even if `limit` is smaller than the unread count; pass `limit >= agent_unread_count` to see all of it) |
 | `search_messages` | `query` | Array of `Message` | Follow-up lookups, historical context, "what did X say about Y" |
 | `send_message` | `chat_id`, `text` | `{chat_id, message_id, pending_message_id, resolved, client_tag, status}` | The headline reply/notify tool (optional `client_tag` echo key; optional `keep_unread` re-flags a previously unread chat after the send). `message_id` is the resolved final bridge id when `resolved: true`, else the pending id |
 | `note_to_self` | `text` | same | Agent self-notes, debug output, scheduled reminders — auto-resolves to the Beeper-native Note to self chat (won't leak into per-platform saved-messages chats) |
@@ -538,7 +538,7 @@ Chat:
   unread_count     integer
   marked_unread    boolean (manually flagged unread; list_unread includes these)
   agent_unread_count    integer (get_chat / list_unread only): YOUR unread count, independent of the human's Beeper read state;
-                        read_chat and send_message move your position forward, poll_messages / webhook / list_* never do.
+                        read_chat (to the newest message, regardless of limit) and send_message move your position forward, poll_messages / webhook / list_* never do.
                         One sortKey per chat in agent-positions.json beside sent-ledger.json; starts at Beeper's read marker.
   agent_unread_capped   true only when agent_unread_count is a lower bound (newest page all unread, more exist)
 

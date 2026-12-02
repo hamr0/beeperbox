@@ -765,7 +765,7 @@ const TOOLS = [
   },
   {
     name: 'read_chat',
-    description: 'Fetch the most recent messages from one chat. Returns messages in chronological order (oldest to newest within the page) with normalized sender info, network, and chat_id propagated to every message. Use this to read context before replying, or to pull the last few messages of a conversation for the LLM to reason about.',
+    description: 'Fetch the most recent messages from one chat. Marks the chat read for agent_unread_count up to the newest message, even if limit is smaller than the unread count; pass limit >= agent_unread_count to see every unread message. Returns messages in chronological order (oldest to newest within the page) with normalized sender info, network, and chat_id propagated to every message. Use this to read context before replying, or to pull the last few messages of a conversation for the LLM to reason about.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1042,12 +1042,12 @@ function persistPositions() {
 
 // Move a chat's position forward to `sortKey`; ignores invalid keys and any
 // key not strictly newer than the stored one. Returns true if it moved.
-function advancePosition(chatID, sortKey) {
+function advancePosition(chatID, sortKey, { persist = true } = {}) {
   if (!chatID || !isSortKey(sortKey)) return false;
   const pos = loadPositions();
   if (pos[chatID] !== undefined && !sortKeyGt(sortKey, pos[chatID])) return false;
   pos[chatID] = sortKey;
-  persistPositions();
+  if (persist) persistPositions();
   return true;
 }
 
@@ -1055,12 +1055,12 @@ function advancePosition(chatID, sortKey) {
 // No stored position → seed from Beeper's lastReadMessageSortKey (so the agent
 // starts equal to Beeper); if that is missing, fall back to Beeper's unread count
 // for this call and store nothing. Returns { count, capped } or null on failure.
-async function agentUnreadFor(raw) {
+async function agentUnreadFor(raw, opts) {
   const pos = loadPositions();
   let position = pos[raw.id];
   if (position === undefined) {
     if (!isSortKey(raw.lastReadMessageSortKey)) return { count: raw.unreadCount || 0, capped: false };
-    advancePosition(raw.id, raw.lastReadMessageSortKey);
+    advancePosition(raw.id, raw.lastReadMessageSortKey, opts);
     position = raw.lastReadMessageSortKey;
   }
   // The raw chat's `preview` is its newest message: nothing newer than the
@@ -1090,9 +1090,9 @@ async function agentUnreadFor(raw) {
 
 // Attach agent_unread_count (+ agent_unread_capped only when true) to a
 // normalized chat. Note-to-self is excluded; a failed count omits the field.
-async function withAgentUnread(chat, raw) {
+async function withAgentUnread(chat, raw, opts) {
   if (chat.is_note_to_self) return chat;
-  const r = await agentUnreadFor(raw);
+  const r = await agentUnreadFor(raw, opts);
   if (!r) return chat;
   chat.agent_unread_count = r.count;
   if (r.capped) chat.agent_unread_capped = true;
@@ -1303,14 +1303,17 @@ async function callTool(name, args) {
       ]);
       const list = raw.items || raw.chats || (Array.isArray(raw) ? raw : []);
       // Agent counts only for the chats in this page (bounded), sequentially.
+      // Seeding writes are deferred and flushed once at the end.
       const out = [];
+      const before = JSON.stringify(loadPositions());
       for (const rawChat of list) {
         const c = normalizeChat(rawChat, accounts);
         if (c.is_note_to_self) continue;
-        await withAgentUnread(c, rawChat);
+        await withAgentUnread(c, rawChat, { persist: false });
         if (c.unread_count > 0 || c.marked_unread || c.agent_unread_count > 0) out.push(c);
         if (out.length >= limit) break;
       }
+      if (JSON.stringify(positions) !== before) persistPositions();
       return out;
     }
 

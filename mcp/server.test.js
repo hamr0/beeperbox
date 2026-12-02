@@ -1664,3 +1664,22 @@ test('positions survive a restart (reload from disk)', () => withLedger(async ()
   S._resetLedger();   // drops in-memory positions too (same path via BEEPERBOX_SENT_LEDGER)
   assert.deepEqual(S.loadPositions(), { c1: '123456789012345678901' });
 }));
+
+test('list_unread seeding 3 chats writes agent-positions.json once, not once per chat', () => withLedger(async () => {
+  stubAgent({
+    chats: ['a', 'b', 'c'].map((id) => chatRaw({ id, preview: { sortKey: '10' } })),
+    msgs: {},
+  });
+  const origRename = fs.renameSync;
+  const origWrite = fs.writeFileSync;
+  let renames = 0, writes = 0;
+  fs.renameSync = (...a) => { if (String(a[1]).endsWith('agent-positions.json')) renames++; return origRename(...a); };
+  fs.writeFileSync = (...a) => { if (String(a[0]).includes('agent-positions.json')) writes++; return origWrite(...a); };
+  try { await S.callTool('list_unread', {}); } finally { fs.renameSync = origRename; fs.writeFileSync = origWrite; }
+  assert.equal(renames, 1);
+  assert.equal(writes, 1);
+  assert.deepEqual(readPos(), { a: '10', b: '10', c: '10' });
+  renames = 0; fs.renameSync = (...a) => { renames++; return origRename(...a); };
+  try { await S.callTool('list_unread', {}); } finally { fs.renameSync = origRename; }
+  assert.equal(renames, 0);  // nothing changed → no write
+}));

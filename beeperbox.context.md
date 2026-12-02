@@ -153,7 +153,7 @@ Fetch the most recent messages from one chat. Messages are ordered oldest-first 
 
 **Arguments:** `{chat_id: string, limit?: integer(1..100) = 20}`.
 **Returns:** array of `Message`.
-**Side effect:** moves the agent's own unread position for this chat to the newest message returned (see `agent_unread_count` on `Chat`). It does not touch Beeper's read state.
+**Side effect:** moves the agent's own unread position for this chat to the newest message returned, even if `limit` is smaller than the unread count (like opening a chat in Beeper); pass `limit >= agent_unread_count` to see every unread message (see `agent_unread_count` on `Chat`). It does not touch Beeper's read state.
 
 ### `search_messages`
 
