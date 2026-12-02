@@ -134,7 +134,7 @@ Top recently active chats. Excludes note-to-self.
 
 ### `list_unread`
 
-Same as `list_inbox` but only chats where `unread_count > 0`.
+Same as `list_inbox` but only chats where `unread_count > 0` or `marked_unread` is true (manually flagged unread, e.g. by `send_message` with `keep_unread`).
 
 **Arguments:** `{limit?: integer(1..100) = 20}`.
 **Returns:** array of `Chat`.
@@ -198,9 +198,10 @@ while (true) {
 
 Send a text message to a chat. Markdown supported.
 
-**Arguments:** `{chat_id: string, text: string, reply_to_message_id?: string, client_tag?: string}`.
-**Returns:** `{chat_id, message_id, pending_message_id, resolved, client_tag, status: "sent"}`.
+**Arguments:** `{chat_id: string, text: string, reply_to_message_id?: string, client_tag?: string, keep_unread?: boolean}`.
+**Returns:** `{chat_id, message_id, pending_message_id, resolved, client_tag, status: "sent"}` (plus `kept_unread` / `keep_unread_warning` when `keep_unread` was requested).
 **Note:** `message_id` is the **final bridge id** when beeperbox could resolve it (`resolved: true`), else the `pendingMessageID` (`resolved: false`). `pending_message_id` is always the raw pending id. Use `message_id` for downstream `react_to_message`. The resolution is what lets the echo-guard match read-backs by **exact id**, not text (see the Message schema caveat).
+**`keep_unread` (default false):** sending moves Beeper's read marker, so a chat that was unread becomes read. With `keep_unread: true`, beeperbox checks the chat first and, if it was unread (`unread_count > 0` or `marked_unread`), re-flags it unread after the send. `kept_unread` is `true` only when re-flagged; `false` when the chat was already read (left read) or the flag could not be set (then `keep_unread_warning` says why). It never fails or repeats the send. The exact unread divider position cannot be restored (Beeper limitation).
 **`client_tag` (echo-guard):** optional idempotency/echo key. beeperbox records it against this send and echoes it back on the message — marked `source: "api"` — when it reappears in `poll_messages` / `read_chat`. Lets an agent recognize and skip its own programmatic sends without a brittle text-prefix hack (see `poll_messages` and the Message schema).
 
 ### `note_to_self`
@@ -254,7 +255,8 @@ Two normalized shapes. Learn them once and every tool returns the same thing.
   "is_group": false,
   "is_note_to_self": false,
   "last_message_at": "2026-04-13T09:30:00Z",
-  "unread_count": 2
+  "unread_count": 2,
+  "marked_unread": false
 }
 ```
 
@@ -268,6 +270,7 @@ Two normalized shapes. Learn them once and every tool returns the same thing.
 | `is_note_to_self` | Always `false` in `list_inbox` / `list_unread` output (they filter). Use `note_to_self` tool for the self chat. |
 | `last_message_at` | ISO 8601. Use for recency sorting. |
 | `unread_count` | Integer. Prioritization signal. |
+| `marked_unread` | Boolean. True when the chat is manually flagged unread (Beeper "mark as unread"), even if `unread_count` is 0. |
 
 ### `Message`
 
