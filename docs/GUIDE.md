@@ -505,7 +505,7 @@ beeperbox exposes 12 semantic tools over Model Context Protocol on two interchan
 |---|---|---|---|
 | `list_accounts` | — | Array of accounts with `network` slug + `network_label` | Discover which platforms are reachable at session start |
 | `list_inbox` | — | Array of `Chat` | Triage: what's happening right now |
-| `list_unread` | — | Array of `Chat` (unread only) | "What needs my attention?" — primary inbox check |
+| `list_unread` | — | Array of `Chat` (unread only) | "What needs my attention?" — primary inbox check. A chat can be listed with agent_unread_count 0 (the human has not read it in Beeper, but you have), so filter on agent_unread_count > 0 for "needs my attention". |
 | `poll_messages` | — | `{cursor, messages: Message[], has_more}` | Watch loop: "what's new since I last looked?" — passive, restart-resumable, echo-guarded |
 | `get_chat` | `chat_id` | `Chat` | Refresh one chat's state before replying |
 | `read_chat` | `chat_id` | Array of `Message` (oldest first) | Pull conversation context for the LLM to reason about (marks the chat read for your `agent_unread_count` up to the newest message, even if `limit` is smaller than the unread count; pass `limit >= agent_unread_count` to see all of it) |

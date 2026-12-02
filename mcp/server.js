@@ -858,7 +858,7 @@ const TOOLS = [
   },
   {
     name: 'list_unread',
-    description: 'List chats that have one or more unread messages. Same Chat schema as list_inbox, filtered to only chats where unread_count > 0 or marked_unread is true (manually flagged unread, e.g. via send_message keep_unread), or agent_unread_count > 0 (your own unread count — set by read_chat/send_message, independent of the human\'s Beeper read state; shown on each result). Use this as the primary "what needs my attention right now?" tool — agents typically call this first to triage, then read_chat on each result to fetch the actual unread messages.',
+    description: 'List chats that have one or more unread messages. Same Chat schema as list_inbox, filtered to only chats where unread_count > 0 or marked_unread is true (manually flagged unread, e.g. via send_message keep_unread), or agent_unread_count > 0 (your own unread count — set by read_chat/send_message, independent of the human\'s Beeper read state; shown on each result). A chat can be listed with agent_unread_count 0 (the human has not read it in Beeper, but you have), so filter on agent_unread_count > 0 for "needs my attention".Use this as the primary "what needs my attention right now?" tool — agents typically call this first to triage, then read_chat on each result to fetch the actual unread messages.',
     inputSchema: {
       type: 'object',
       properties: {

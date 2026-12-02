@@ -136,6 +136,8 @@ Top recently active chats. Excludes note-to-self.
 
 Same as `list_inbox` but only chats where `unread_count > 0` or `marked_unread` is true (manually flagged unread, e.g. by `send_message` with `keep_unread`) or `agent_unread_count > 0` (your own unread position, see `Chat`).
 
+A chat can be listed with agent_unread_count 0 (the human has not read it in Beeper, but you have), so filter on agent_unread_count > 0 for "needs my attention".
+
 **Arguments:** `{limit?: integer(1..100) = 20}`.
 **Returns:** array of `Chat`.
 **Primary triage tool** — call this first to see what needs attention.
