@@ -162,6 +162,8 @@ Every chat and message carries both `network` (machine slug: `whatsapp`, `telegr
 
 **`source` echo-guard.** On one Beeper account, both the owner's own typed messages and the agent's API replies are `sender.is_self === true`, so `is_self` can't stop an agent from answering its own sends. Every `Message` therefore carries `source` (`"api"` if *this* beeperbox sent it via `send_message`/`note_to_self`, else `"external"`) plus an echoed `client_tag`. The send tools record what they send to a ledger persisted in the config volume (`BEEPERBOX_SENT_LEDGER`); read-back tags the match. Match is best-effort and **unverified against a live account** (the standing CI-gate limitation); documented conservatively so a human re-typing identical text is never mis-tagged.
 
+**`send_message` `keep_unread` and agent unread positions.** A send marks the chat read in Beeper; `keep_unread:true` re-flags it unread afterwards (#48). Beeper can only re-flag the whole chat: the read marker moves forward only and the `messageID` on `/unread` is ignored, so the exact unread divider cannot be restored. Separately, the agent keeps its own read state, independent of the human's: one `sortKey` per chat in `agent-positions.json` beside the sent-ledger, seeded from Beeper's `lastReadMessageSortKey` and advanced only by `read_chat` and `send_message`. It surfaces as `agent_unread_count` on `get_chat` and `list_unread`, and `list_unread` also includes chats with `marked_unread` or `agent_unread_count > 0`.
+
 ### 6.3 Operational properties
 
 - **One-time login, persistent state.** Named volume holds login + bridge state; survives restart/rebuild/reboot. Bridges configured on an existing Beeper account (e.g. on a phone) inherit automatically — bridge state lives on Beeper's servers.

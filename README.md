@@ -105,12 +105,12 @@ This is not a thin proxy over Beeper's API. It is 12 verbs built for an LLM to u
 |---|---|---|
 | **read** | `list_accounts` | connected networks, with connection `status` |
 | | `list_inbox` | most recently active chats, with unread counts |
-| | `list_unread` | only chats with `unread_count > 0` |
-| | `get_chat` | one chat's metadata |
+| | `list_unread` | only chats with `unread_count > 0`, `marked_unread`, or the agent's own `agent_unread_count > 0` |
+| | `get_chat` | one chat's metadata, incl. the agent's own `agent_unread_count` |
 | | `read_chat` | a chat's recent messages, oldest first |
 | | `search_messages` | full-text search across every chat |
 | | `download_asset` | an attachment's bytes (base64), by `src_url` or `chat_id` + `message_id` |
-| **write** | `send_message` | reply or start a chat; markdown, `reply_to_message_id`, optional `client_tag` |
+| **write** | `send_message` | reply or start a chat; markdown, `reply_to_message_id`, optional `client_tag`, optional `keep_unread` |
 | | `note_to_self` | the agent's private command channel, hidden from inbox views |
 | | `react_to_message` | an emoji reaction, visible on every network |
 | | `archive_chat` | marks a chat done (Beeper has no mark-as-read) |

@@ -21,6 +21,9 @@ on:
       - 'entrypoint.sh'
       - 'docker-compose.yml'
       - 'scripts/mcp-guard-check.sh'
+      - 'scripts/roll-decision.sh'
+      - 'scripts/roll-decision-check.sh'
+      - '.github/workflows/release.yml'
       - 'scripts/asset-serve-check.js'
       - 'scripts/first-paint-check.sh'
       - 'scripts/vnc-paint-probe.py'
@@ -53,6 +56,10 @@ jobs:
         # Spins the real MCP server against a stub /v1/assets/serve and exercises
         # the tough turns: binary integrity, both byte-cap paths, error branches.
         run: node scripts/asset-serve-check.js
+
+      - name: Release roll-decision check (pure, no docker)
+        # The :latest -> :previous roll decision release.yml publishes with.
+        run: bash scripts/roll-decision-check.sh
 
   mcp-guard-matrix:
     runs-on: ubuntu-latest
