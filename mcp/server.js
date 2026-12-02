@@ -613,7 +613,6 @@ function loadLedger() {
   if (ledger) return ledger;
   ledger = [];
   try {
-    const fs = require('fs');
     const arr = JSON.parse(fs.readFileSync(ledgerPath(), 'utf8'));
     if (Array.isArray(arr)) ledger = arr.slice(-LEDGER_MAX);
   } catch { /* best-effort: no ledger yet, unreadable, or bad json → start empty */ }

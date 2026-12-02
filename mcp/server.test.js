@@ -1650,6 +1650,21 @@ test('list envelope unwrap: items / chats key / bare array all list the chat; un
   }
 }));
 
+test('list envelope unwrap: {messages:[...]} (no items) reaches read_chat and the agent-unread count', () => withLedger(async () => {
+  const c = chatRaw({ unreadCount: 2, preview: { sortKey: '12' } });
+  global.fetch = async (url) => {
+    const u = String(url).replace(/^https?:\/\/[^/]+/, '');
+    const ok = (body) => ({ ok: true, status: 200, text: async () => JSON.stringify(body) });
+    if (u.includes('/v1/accounts')) return ok([acct('matrix', 'Beeper')]);
+    if (/\/messages\?/.test(u)) return ok({ messages: [msg(12), msg(11)] });
+    if (/\/v1\/chats\/c1$/.test(u)) return ok(c);
+    return ok({ items: [c] });
+  };
+  const out = await S.callTool('list_unread', {});   // before read_chat, which advances the agent position
+  assert.equal(out[0].agent_unread_count, 2);
+  assert.equal((await S.callTool('read_chat', { chat_id: 'c1' })).length, 2);
+}));
+
 test('list_inbox does not carry agent_unread_count', () => withLedger(async () => {
   stubAgent({ chats: [chatRaw()], msgs: {} });
   const out = await S.callTool('list_inbox', {});
