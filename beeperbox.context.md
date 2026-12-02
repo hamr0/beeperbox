@@ -134,7 +134,7 @@ Top recently active chats. Excludes note-to-self.
 
 ### `list_unread`
 
-Same as `list_inbox` but only chats where `unread_count > 0` or `marked_unread` is true (manually flagged unread, e.g. by `send_message` with `keep_unread`).
+Same as `list_inbox` but only chats where `unread_count > 0` or `marked_unread` is true (manually flagged unread, e.g. by `send_message` with `keep_unread`) or `agent_unread_count > 0` (your own unread position, see `Chat`).
 
 **Arguments:** `{limit?: integer(1..100) = 20}`.
 **Returns:** array of `Chat`.
@@ -153,6 +153,7 @@ Fetch the most recent messages from one chat. Messages are ordered oldest-first 
 
 **Arguments:** `{chat_id: string, limit?: integer(1..100) = 20}`.
 **Returns:** array of `Message`.
+**Side effect:** moves the agent's own unread position for this chat to the newest message returned (see `agent_unread_count` on `Chat`). It does not touch Beeper's read state.
 
 ### `search_messages`
 
@@ -256,7 +257,8 @@ Two normalized shapes. Learn them once and every tool returns the same thing.
   "is_note_to_self": false,
   "last_message_at": "2026-04-13T09:30:00Z",
   "unread_count": 2,
-  "marked_unread": false
+  "marked_unread": false,
+  "agent_unread_count": 2
 }
 ```
 
@@ -271,6 +273,8 @@ Two normalized shapes. Learn them once and every tool returns the same thing.
 | `last_message_at` | ISO 8601. Use for recency sorting. |
 | `unread_count` | Integer. Prioritization signal. |
 | `marked_unread` | Boolean. True when the chat is manually flagged unread (Beeper "mark as unread"), even if `unread_count` is 0. |
+| `agent_unread_count` | Integer, on `get_chat` and `list_unread` only (not `list_inbox`, not note-to-self). The agent's own unread count: messages from others after the agent's position in this chat, independent of the human's Beeper read state. The position starts at Beeper's read marker and moves forward on `read_chat` and `send_message`; `poll_messages`, the webhook and `list_*` never move it. Stored as one sortKey per chat in `agent-positions.json` beside the sent-ledger. |
+| `agent_unread_capped` | Only present (`true`) when `agent_unread_count` is a lower bound: the newest page was all unread and more messages exist. |
 
 ### `Message`
 
