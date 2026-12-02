@@ -27,10 +27,10 @@ fi
 label() { jq -r --arg k "$1" '(.["linux/amd64"] // .) | .config.Labels[$k] // ""' "$cfg_file"; }
 cur_beeper="$(label io.beeperbox.beeper-version)"
 cur_rev="$(label org.opencontainers.image.revision)"
-if [ -n "$cur_beeper" ] && [ -n "$cur_rev" ] && [ "$cur_beeper" = "$new_beeper" ] && [ "$cur_rev" = "$new_rev" ]; then
+if [ "$cur_beeper" = "$new_beeper" ] && [ "$cur_rev" = "$new_rev" ]; then
   echo "no roll: :latest is already Beeper $cur_beeper @ ${cur_rev:0:12}; :previous unchanged" >&2
   echo no-roll
 else
-  echo "rolled $IMG:latest -> $IMG:previous (was Beeper '${cur_beeper:-unlabelled}' @ '${cur_rev:0:12}'; publishing Beeper $new_beeper @ ${new_rev:0:12})" >&2
+  echo "rolling $IMG:latest -> $IMG:previous (was Beeper '${cur_beeper:-unlabelled}' @ '${cur_rev:0:12}'; publishing Beeper $new_beeper @ ${new_rev:0:12})" >&2
   echo roll
 fi
