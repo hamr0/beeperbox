@@ -1379,3 +1379,307 @@ test('webhook waiting: non-network errors (HTTP status, malformed cursor) keep l
   assert.equal(h.logs.filter((l) => /seed failed: beeper api 503/.test(l)).length, 2);
   assert.ok(h.logs.every((l) => !/waiting for Beeper|reachable/.test(l)));
 });
+
+// ── send_message keep_unread (#48) + Chat.marked_unread ───────────
+// Records every Beeper call as "METHOD path" so ordering/absence is assertable.
+function stubKeepUnread({ chat, getFails = false, unreadFails = false }) {
+  const calls = [];
+  global.fetch = async (url, init = {}) => {
+    const u = String(url).replace(/^https?:\/\/[^/]+/, '');
+    const method = init.method || 'GET';
+    calls.push({ key: `${method} ${u}`, body: init.body });
+    const ok = (body) => ({ ok: true, status: 200, text: async () => JSON.stringify(body) });
+    if (u.includes('/v1/accounts')) return ok([acct('matrix', 'Beeper')]);
+    if (method === 'POST' && u.endsWith('/messages')) return ok({ chatID: 'c1', pendingMessageID: 'p1' });
+    if (method === 'GET' && u.endsWith('/messages/p1')) return ok({ id: 'final1', sortKey: '100' });
+    if (method === 'POST' && u.endsWith('/unread')) {
+      return unreadFails ? { ok: false, status: 500, text: async () => 'boom' } : ok({});
+    }
+    if (method === 'GET' && /\/v1\/chats\/c1$/.test(u)) {
+      return getFails ? { ok: false, status: 503, text: async () => 'down' } : ok(chat);
+    }
+    return ok({});
+  };
+  return calls;
+}
+const withLedger = async (fn) => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'bbx-ku-')), 'ledger.json');
+  process.env.BEEPERBOX_SENT_LEDGER = file; S._resetLedger();
+  try { await fn(); } finally {
+    global.fetch = REAL_FETCH; delete process.env.BEEPERBOX_SENT_LEDGER; S._resetLedger(); S._resetAccountCache();
+  }
+};
+const keys = (calls) => calls.map((c) => c.key.replace('/v1/chats/c1', 'C'));
+
+test('send_message without keep_unread: no pre-GET, no /unread, no extra result fields', () => withLedger(async () => {
+  const calls = stubKeepUnread({ chat: { id: 'c1', unreadCount: 3 } });
+  const r = await S.callTool('send_message', { chat_id: 'c1', text: 'hi' });
+  assert.deepEqual(keys(calls), ['POST C/messages', 'GET C/messages/p1']);
+  assert.ok(!('kept_unread' in r) && !('keep_unread_warning' in r));
+  assert.equal(r.message_id, 'final1');
+}));
+
+test('send_message keep_unread:true on an unread chat: GET, send, POST /unread {} in order; kept_unread true', () => withLedger(async () => {
+  const calls = stubKeepUnread({ chat: { id: 'c1', unreadCount: 2 } });
+  const r = await S.callTool('send_message', { chat_id: 'c1', text: 'hi', keep_unread: true });
+  const k = keys(calls);
+  assert.equal(k[0], 'GET C');
+  assert.equal(k[1], 'POST C/messages');
+  assert.equal(k[k.length - 1], 'POST C/unread');
+  assert.equal(calls[calls.length - 1].body, '{}');
+  assert.equal(r.kept_unread, true);
+  assert.ok(!('keep_unread_warning' in r));
+}));
+
+test('send_message keep_unread:true on a manually-flagged chat (unreadCount 0, isMarkedUnread) re-flags', () => withLedger(async () => {
+  const calls = stubKeepUnread({ chat: { id: 'c1', unreadCount: 0, isMarkedUnread: true } });
+  const r = await S.callTool('send_message', { chat_id: 'c1', text: 'hi', keep_unread: true });
+  assert.equal(r.kept_unread, true);
+  assert.ok(keys(calls).includes('POST C/unread'));
+}));
+
+test('send_message keep_unread:true on a read chat: no /unread call, kept_unread false, no warning', () => withLedger(async () => {
+  const calls = stubKeepUnread({ chat: { id: 'c1', unreadCount: 0, isMarkedUnread: false } });
+  const r = await S.callTool('send_message', { chat_id: 'c1', text: 'hi', keep_unread: true });
+  assert.ok(!keys(calls).includes('POST C/unread'));
+  assert.equal(r.kept_unread, false);
+  assert.ok(!('keep_unread_warning' in r));
+}));
+
+test('send_message keep_unread: /unread failure never throws or resends; one send call; warning set', () => withLedger(async () => {
+  const calls = stubKeepUnread({ chat: { id: 'c1', unreadCount: 1 }, unreadFails: true });
+  const r = await S.callTool('send_message', { chat_id: 'c1', text: 'hi', keep_unread: true });
+  assert.equal(keys(calls).filter((x) => x === 'POST C/messages').length, 1);
+  assert.equal(keys(calls).filter((x) => x === 'POST C/unread').length, 1);
+  assert.equal(r.message_id, 'final1');
+  assert.equal(r.status, 'sent');
+  assert.equal(r.kept_unread, false);
+  assert.match(r.keep_unread_warning, /500/);
+}));
+
+test('send_message keep_unread: pre-send GET failure still sends; kept_unread false + warning; no /unread', () => withLedger(async () => {
+  const calls = stubKeepUnread({ chat: {}, getFails: true });
+  const r = await S.callTool('send_message', { chat_id: 'c1', text: 'hi', keep_unread: true });
+  assert.equal(keys(calls).filter((x) => x === 'POST C/messages').length, 1);
+  assert.ok(!keys(calls).includes('POST C/unread'));
+  assert.equal(r.status, 'sent');
+  assert.equal(r.kept_unread, false);
+  assert.match(r.keep_unread_warning, /503/);
+}));
+
+test('normalizeChat: marked_unread maps raw.isMarkedUnread, false when missing', () => {
+  assert.equal(S.normalizeChat({ id: 'a', isMarkedUnread: true }, {}).marked_unread, true);
+  assert.equal(S.normalizeChat({ id: 'a', isMarkedUnread: false }, {}).marked_unread, false);
+  assert.equal(S.normalizeChat({ id: 'a' }, {}).marked_unread, false);
+});
+
+test('list_unread includes a chat with unreadCount 0 but isMarkedUnread, excludes plain read chats', async () => {
+  S._resetAccountCache();
+  const state = { chats: [
+    { id: 'flag', title: 'f', accountID: 'matrix', unreadCount: 0, isMarkedUnread: true },
+    { id: 'read', title: 'r', accountID: 'matrix', unreadCount: 0 },
+    { id: 'cnt', title: 'c', accountID: 'matrix', unreadCount: 2 },
+  ], msgs: {} };
+  stubBeeper(state);
+  try {
+    const out = await S.callTool('list_unread', {});
+    assert.deepEqual(out.map((c) => c.id).sort(), ['cnt', 'flag']);
+  } finally { global.fetch = REAL_FETCH; S._resetAccountCache(); }
+});
+
+// ── agent unread positions ────────────────────────────────────────
+// Stub with mutable chats/messages that records "METHOD path" per call.
+function stubAgent(state) {
+  const calls = [];
+  global.fetch = async (url, init = {}) => {
+    const u = String(url).replace(/^https?:\/\/[^/]+/, '');
+    const method = init.method || 'GET';
+    calls.push(`${method} ${u}`);
+    const ok = (body) => ({ ok: true, status: 200, text: async () => JSON.stringify(body) });
+    if (u.includes('/v1/accounts')) return ok([acct('matrix', 'Beeper')]);
+    if (method === 'POST' && /\/messages$/.test(u)) return ok({ chatID: 'c1', pendingMessageID: 'p1' });
+    if (method === 'GET' && /\/messages\/p1$/.test(u)) {
+      return state.resolveFails ? { ok: false, status: 404, text: async () => 'nf' } : ok({ id: 'final1', sortKey: state.sentSortKey });
+    }
+    let m = u.match(/\/v1\/chats\/([^/?]+)\/messages\?/);
+    if (m) return ok({ items: state.msgs[decodeURIComponent(m[1])] || [], hasMore: !!state.hasMore });
+    m = u.match(/\/v1\/chats\/([^/?]+)$/);
+    if (m) {
+      if (state.chatGetFails) return { ok: false, status: 503, text: async () => 'down' };
+      return ok(state.chats.find((c) => c.id === decodeURIComponent(m[1])));
+    }
+    if (u.startsWith('/v1/chats')) return ok({ items: state.chats });
+    return ok({});
+  };
+  return calls;
+}
+const msg = (sortKey, isSender = false) => ({ id: `m${sortKey}`, chatID: 'c1', sortKey: String(sortKey), isSender, text: 't', type: 'TEXT', timestamp: T0 });
+const chatRaw = (o = {}) => ({ id: 'c1', title: 'one', accountID: 'matrix', unreadCount: 0, lastReadMessageSortKey: '10', ...o });
+const posFile = () => S.positionsPath();
+const readPos = () => JSON.parse(fs.readFileSync(posFile(), 'utf8'));
+
+test('agent unread: seeds from lastReadMessageSortKey, persists, and counts non-self messages after it', () => withLedger(async () => {
+  stubAgent({ chats: [chatRaw({ unreadCount: 2 })], msgs: { c1: [msg(13), msg(12, true), msg(11), msg(10)] } });
+  const c = await S.callTool('get_chat', { chat_id: 'c1' });
+  assert.equal(c.agent_unread_count, 2);          // 13 and 11; 12 is isSender, 10 is not newer
+  assert.ok(!('agent_unread_capped' in c));
+  assert.deepEqual(readPos(), { c1: '10' });
+}));
+
+test('agent unread: missing lastReadMessageSortKey does not seed; falls back to unread_count', () => withLedger(async () => {
+  const calls = stubAgent({ chats: [chatRaw({ unreadCount: 4, lastReadMessageSortKey: undefined })], msgs: {} });
+  const c = await S.callTool('get_chat', { chat_id: 'c1' });
+  assert.equal(c.agent_unread_count, 4);
+  assert.ok(!fs.existsSync(posFile()));
+  assert.ok(!calls.some((k) => k.includes('/messages?')));
+}));
+
+test('agent unread: sortKeys compare numerically ("9" < "10"), not as strings', () => withLedger(async () => {
+  stubAgent({ chats: [chatRaw({ lastReadMessageSortKey: '9' })], msgs: { c1: [msg(10)] } });
+  assert.equal((await S.callTool('get_chat', { chat_id: 'c1' })).agent_unread_count, 1);
+  S.advancePosition('c1', '10');
+  S.advancePosition('c1', '9');                    // string compare would move this "forward"
+  assert.equal(readPos().c1, '10');
+}));
+
+test('agent unread: position never moves backwards', () => withLedger(async () => {
+  assert.equal(S.advancePosition('c1', '50'), true);
+  assert.equal(S.advancePosition('c1', '49'), false);
+  assert.equal(S.advancePosition('c1', '50'), false);
+  assert.equal(S.advancePosition('c1', 'abc'), false);
+  assert.equal(S.advancePosition('c1', '51'), true);
+  assert.equal(readPos().c1, '51');
+}));
+
+test('agent unread: preview at/below position means count 0 with NO messages fetch', () => withLedger(async () => {
+  const calls = stubAgent({ chats: [chatRaw({ preview: { sortKey: '10' } })], msgs: { c1: [msg(99)] } });
+  const c = await S.callTool('get_chat', { chat_id: 'c1' });
+  assert.equal(c.agent_unread_count, 0);
+  assert.ok(!calls.some((k) => k.includes('/messages?')));
+}));
+
+test('agent unread: full page all newer than position and hasMore -> capped:true with the number', () => withLedger(async () => {
+  const many = Array.from({ length: 25 }, (_, i) => msg(100 - i));
+  stubAgent({ chats: [chatRaw()], msgs: { c1: many }, hasMore: true });
+  const c = await S.callTool('get_chat', { chat_id: 'c1' });
+  assert.equal(c.agent_unread_count, 25);
+  assert.equal(c.agent_unread_capped, true);
+}));
+
+test('agent unread: page reaching back to the position is not capped even with hasMore', () => withLedger(async () => {
+  stubAgent({ chats: [chatRaw()], msgs: { c1: [msg(12), msg(10)] }, hasMore: true });
+  const c = await S.callTool('get_chat', { chat_id: 'c1' });
+  assert.equal(c.agent_unread_count, 1);
+  assert.ok(!('agent_unread_capped' in c));
+}));
+
+test('agent unread: note-to-self gets no agent fields', () => withLedger(async () => {
+  stubAgent({ chats: [chatRaw({ participants: { total: 1, items: [{ isSelf: true }] } })], msgs: { c1: [msg(13)] } });
+  assert.ok(!('agent_unread_count' in await S.callTool('get_chat', { chat_id: 'c1' })));
+}));
+
+test('agent unread: a failed messages fetch omits the field and never throws', () => withLedger(async () => {
+  stubAgent({ chats: [chatRaw()], msgs: {} });
+  const f = global.fetch;
+  global.fetch = async (url, init) => /\/messages\?/.test(String(url)) ? { ok: false, status: 500, text: async () => 'x' } : f(url, init);
+  const c = await S.callTool('get_chat', { chat_id: 'c1' });
+  assert.ok(!('agent_unread_count' in c));
+}));
+
+test('read_chat advances the position to the newest returned message; agent count then 0', () => withLedger(async () => {
+  stubAgent({ chats: [chatRaw({ unreadCount: 3 })], msgs: { c1: [msg(13), msg(12), msg(11), msg(10)] } });
+  assert.equal((await S.callTool('get_chat', { chat_id: 'c1' })).agent_unread_count, 3);
+  await S.callTool('read_chat', { chat_id: 'c1', limit: 2 });   // returns 13, 12
+  assert.equal(readPos().c1, '13');
+  assert.equal((await S.callTool('get_chat', { chat_id: 'c1' })).agent_unread_count, 0);
+}));
+
+test('read_chat with limit below the newest never moves the position backwards', () => withLedger(async () => {
+  S.advancePosition('c1', '20');
+  stubAgent({ chats: [chatRaw()], msgs: { c1: [msg(13), msg(12)] } });
+  await S.callTool('read_chat', { chat_id: 'c1' });
+  assert.equal(readPos().c1, '20');
+}));
+
+test('send_message advances the position to the resolved sent sortKey; no extra GET', () => withLedger(async () => {
+  const calls = stubAgent({ chats: [chatRaw()], msgs: {}, sentSortKey: '77' });
+  await S.callTool('send_message', { chat_id: 'c1', text: 'hi' });
+  assert.equal(readPos().c1, '77');
+  assert.ok(!calls.includes('GET /v1/chats/c1'));
+}));
+
+test('send_message with no resolved sortKey falls back to the chat lastReadMessageSortKey (one GET)', () => withLedger(async () => {
+  const calls = stubAgent({ chats: [chatRaw({ lastReadMessageSortKey: '88' })], msgs: {}, resolveFails: true });
+  const r = await S.callTool('send_message', { chat_id: 'c1', text: 'hi' });
+  assert.equal(r.status, 'sent');
+  assert.equal(readPos().c1, '88');
+  assert.equal(calls.filter((k) => k === 'GET /v1/chats/c1').length, 1);
+}));
+
+test('send_message: position look-up failure never fails the send and stores nothing', () => withLedger(async () => {
+  stubAgent({ chats: [chatRaw()], msgs: {}, resolveFails: true, chatGetFails: true });
+  const r = await S.callTool('send_message', { chat_id: 'c1', text: 'hi' });
+  assert.equal(r.status, 'sent');
+  assert.ok(!fs.existsSync(posFile()));
+}));
+
+test('list_unread includes a Beeper-read chat that is agent-unread, with the count; excludes read+caught-up', () => withLedger(async () => {
+  stubAgent({
+    chats: [
+      chatRaw({ id: 'c1', unreadCount: 0 }),                         // Beeper-read, agent-unread (after position below)
+      chatRaw({ id: 'c2', unreadCount: 0, preview: { sortKey: '10' } }),
+    ],
+    msgs: { c1: [msg(12), msg(10)], c2: [] },
+  });
+  S.advancePosition('c1', '9');
+  const out = await S.callTool('list_unread', {});
+  assert.deepEqual(out.map((c) => c.id), ['c1']);
+  assert.equal(out[0].agent_unread_count, 2);
+  assert.equal(out[0].unread_count, 0);
+}));
+
+test('list_inbox does not carry agent_unread_count', () => withLedger(async () => {
+  stubAgent({ chats: [chatRaw()], msgs: {} });
+  const out = await S.callTool('list_inbox', {});
+  assert.ok(!('agent_unread_count' in out[0]));
+}));
+
+test('corrupt agent-positions.json is moved aside, starts empty, and does not throw', () => withLedger(async () => {
+  fs.mkdirSync(path.dirname(posFile()), { recursive: true });
+  fs.writeFileSync(posFile(), '{not json');
+  assert.deepEqual(S.loadPositions(), {});
+  assert.ok(fs.readdirSync(path.dirname(posFile())).some((f) => f.startsWith('agent-positions.json.corrupt-')));
+  assert.ok(!fs.existsSync(posFile()));
+}));
+
+test('agent-positions.json with a non-digit value is treated as corrupt', () => withLedger(async () => {
+  fs.mkdirSync(path.dirname(posFile()), { recursive: true });
+  fs.writeFileSync(posFile(), JSON.stringify({ c1: 'abc' }));
+  assert.deepEqual(S.loadPositions(), {});
+  assert.ok(fs.readdirSync(path.dirname(posFile())).some((f) => f.includes('.corrupt-')));
+}));
+
+test('positions survive a restart (reload from disk)', () => withLedger(async () => {
+  S.advancePosition('c1', '123456789012345678901');
+  S._resetLedger();   // drops in-memory positions too (same path via BEEPERBOX_SENT_LEDGER)
+  assert.deepEqual(S.loadPositions(), { c1: '123456789012345678901' });
+}));
+
+test('list_unread seeding 3 chats writes agent-positions.json once, not once per chat', () => withLedger(async () => {
+  stubAgent({
+    chats: ['a', 'b', 'c'].map((id) => chatRaw({ id, preview: { sortKey: '10' } })),
+    msgs: {},
+  });
+  const origRename = fs.renameSync;
+  const origWrite = fs.writeFileSync;
+  let renames = 0, writes = 0;
+  fs.renameSync = (...a) => { if (String(a[1]).endsWith('agent-positions.json')) renames++; return origRename(...a); };
+  fs.writeFileSync = (...a) => { if (String(a[0]).includes('agent-positions.json')) writes++; return origWrite(...a); };
+  try { await S.callTool('list_unread', {}); } finally { fs.renameSync = origRename; fs.writeFileSync = origWrite; }
+  assert.equal(renames, 1);
+  assert.equal(writes, 1);
+  assert.deepEqual(readPos(), { a: '10', b: '10', c: '10' });
+  renames = 0; fs.renameSync = (...a) => { renames++; return origRename(...a); };
+  try { await S.callTool('list_unread', {}); } finally { fs.renameSync = origRename; }
+  assert.equal(renames, 0);  // nothing changed → no write
+}));
