@@ -1683,3 +1683,20 @@ test('list_unread seeding 3 chats writes agent-positions.json once, not once per
   try { await S.callTool('list_unread', {}); } finally { fs.renameSync = origRename; }
   assert.equal(renames, 0);  // nothing changed → no write
 }));
+
+test('sent-ledger persist is atomic: a crash mid-write leaves the previous ledger loadable', () => withLedger(async () => {
+  S.recordSent({ chat_id: 'c1', sent_id: 'p1', text: 'first' });
+  S._resetLedger();
+  assert.equal(S.loadLedger().length, 1);
+  const realWrite = fs.writeFileSync;
+  fs.writeFileSync = (p, data, opts) => {
+    realWrite(p, String(data).slice(0, Math.floor(String(data).length / 2)), opts);
+    throw Object.assign(new Error('simulated crash'), { code: 'ECRASH' });
+  };
+  try { S.recordSent({ chat_id: 'c1', sent_id: 'p2', text: 'second' }); }
+  finally { fs.writeFileSync = realWrite; }
+  S._resetLedger();
+  const entries = S.loadLedger();
+  assert.equal(entries.length, 1);
+  assert.deepEqual(entries[0].sent_ids, ['p1']);
+}));

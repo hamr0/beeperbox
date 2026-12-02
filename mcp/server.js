@@ -616,13 +616,9 @@ function loadLedger() {
 let ledgerPersistWarned = false;
 function persistLedger() {
   try {
-    const fs = require('fs');
-    const p = ledgerPath();
-    // The per-user XDG dir (~/.config/beeperbox) won't exist on a fresh host —
-    // create it (recursive, ignores already-exists) so the very first send can
-    // persist instead of degrading the guard to in-memory.
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, JSON.stringify(ledger.slice(-LEDGER_MAX)), { mode: 0o600 });
+    // writeJsonAtomic creates the per-user XDG dir (absent on a fresh host) and
+    // renames a tmp file into place, so a crash mid-write can't truncate the ledger.
+    writeJsonAtomic(ledgerPath(), ledger.slice(-LEDGER_MAX));
   } catch (e) {
     // Swallow — a degraded echo-guard must never take down a send. Warn once.
     if (!ledgerPersistWarned) {
