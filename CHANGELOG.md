@@ -12,6 +12,24 @@ beeperbox follows [Semantic Versioning 2.0.0](https://semver.org/) with one conc
 
 Published tags on GHCR: `:X.Y.Z` (exact, immutable), `:X.Y` (rolling within a minor), `:X` (rolling within a major — always `:0` today), `:latest` (newest release tag, rebuilt weekly on the newest Beeper that passed the gates, never below the `beeper-version.txt` floor), `:previous` (the prior `:latest`, moved only when the code or Beeper changes), `:next` (master with the newest stable Beeper Desktop that passed the gates, updated weekly; a passing `:next` promotes its Beeper to `:latest` automatically), `:next-beeper-X.Y.Z` (a specific Beeper build of `:next`), `:edge` (every push to `master`, may break).
 
+## [0.11.0] — 2026-12-02 `[MINOR]`
+
+Unread handling for agents (#48): `send_message` can leave a chat unread, and chats carry the agent's own unread count, independent of the human's Beeper read state. MINOR per the versioning policy: new optional argument and new optional schema fields. Still 12 tools; there is no `mark_read` or `mark_unread`.
+
+### Added
+
+- **`send_message` `keep_unread` (#48).** Sending moves Beeper's read marker, so an unread chat became read. With `keep_unread: true`, beeperbox checks the chat first and, if it was unread (`unread_count > 0` or `marked_unread`), re-flags it unread after the send. The result adds `kept_unread` (`true` only when re-flagged) and `keep_unread_warning` (set when the re-flag could not be applied). Default false; behaviour without the argument is unchanged.
+- **`Chat.marked_unread`.** True when the chat is manually flagged unread in Beeper, even if `unread_count` is 0. `list_unread` now includes flagged chats.
+- **Per-agent unread positions.** `get_chat` and `list_unread` return `agent_unread_count`: messages from others after the agent's own position in the chat, independent of the human's read state. `agent_unread_capped: true` appears when that count is a lower bound (newest page all unread, more messages exist). Positions live in `agent-positions.json` beside `sent-ledger.json`, start at Beeper's read marker, and move forward on `read_chat` (to the newest message returned, even if `limit` is smaller than the unread count) and `send_message`. `poll_messages` and the webhook do not move them. A chat can be listed by `list_unread` with `agent_unread_count` 0 (the human has not read it, you have); filter on `agent_unread_count > 0` for "needs my attention".
+
+### Fixed
+
+- **The sent-ledger is written atomically.** `sent-ledger.json` was written in place, so a crash mid-write could truncate it and wipe recent sends, letting the echo-guard answer the agent's own messages. It now goes through the same atomic write as the new positions file and the webhook state.
+
+### Changed
+
+- CI: the `:latest` → `:previous` roll decision is extracted into `scripts/roll-decision.sh`, with a table-driven check (`scripts/roll-decision-check.sh`) run in the PR gate and the release verify job. The roll log now says "rolling" before the create. No runtime change.
+
 ## [0.10.2] — 2026-11-25 `[PATCH]`
 
 Release-workflow and webhook-diagnostics fixes: `:latest` follows the newest gated Beeper, `:previous` rolls only on change, and the webhook recovers from a garbage cursor and logs auth and unreachable-Beeper problems once. No new MCP tool or schema field.
