@@ -1814,3 +1814,74 @@ test('sent-ledger persist is atomic: a crash mid-write leaves the previous ledge
   assert.equal(entries.length, 1);
   assert.deepEqual(entries[0].sent_ids, ['p1']);
 }));
+
+// ── /messages has no limit param: pages of ~20, followed by cursor ──
+// Newest-first history of `newer` messages after the cursor, then 40 older ones.
+function stubPaged(newer) {
+  const at = (s) => new Date(Date.parse(T0) + s * 1000).toISOString();
+  const all = [];
+  for (let n = newer; n > -40; n--) all.push(pm(`m${n}`, at(n)));
+  const calls = [];
+  stubBeeper({ chats: [{ id: 'c1', title: 'one', accountID: 'matrix', lastActivity: at(newer) }], msgs: {} });
+  const stub = global.fetch;
+  global.fetch = async (url, ...rest) => {
+    const u = new URL(String(url));
+    if (!u.pathname.endsWith('/messages')) return stub(url, ...rest);
+    calls.push(u.search);
+    const from = Number(u.searchParams.get('cursor') || 0);
+    const body = { items: all.slice(from, from + 20), hasMore: from + 20 < all.length, oldestCursor: String(from + 20) };
+    return { ok: true, status: 200, text: async () => JSON.stringify(body) };
+  };
+  return { calls, cursor: S.encodeCursor({ ts: T0, ids: ['m0'] }) };
+}
+const pollPaged = async (fn) => {
+  S._resetAccountCache();
+  try { await fn(); } finally { global.fetch = REAL_FETCH; S._resetAccountCache(); }
+};
+
+for (const limit of [50, 10]) {
+  test(`pollMessages paging: 31 messages after the cursor are all delivered once (limit ${limit})`, () => pollPaged(async () => {
+    let { cursor } = stubPaged(31);
+    const got = [];
+    for (let i = 0; i < 10; i++) {
+      const r = await S.pollMessages({ chat_id: 'c1', cursor, limit });
+      got.push(...r.messages.map((m) => m.id));
+      cursor = r.cursor;
+      assert.equal(r.gaps, undefined);
+      if (!r.has_more) break;
+    }
+    assert.deepEqual(got, Array.from({ length: 31 }, (_, i) => `m${i + 1}`));
+  }));
+}
+
+test('pollMessages paging: more than 100 newer messages flags the chat in gaps', () => pollPaged(async () => {
+  const { cursor } = stubPaged(150);
+  const r = await S.pollMessages({ chat_id: 'c1', cursor, limit: 100 });
+  assert.deepEqual(r.gaps, ['c1']);
+  assert.equal(r.messages.length, 100);
+}));
+
+test('pollMessages paging: a burst within one page costs one /messages request', () => pollPaged(async () => {
+  const { calls, cursor } = stubPaged(5);
+  const r = await S.pollMessages({ chat_id: 'c1', cursor });
+  assert.equal(r.messages.length, 5);
+  assert.equal(calls.length, 1);
+}));
+
+test('search_messages: a limit above Beeper\'s maximum of 20 is capped, not forwarded', () => pollPaged(async () => {
+  const urls = [];
+  stubBeeper({ chats: [], msgs: {} });
+  const stub = global.fetch;
+  global.fetch = async (url, ...rest) => { urls.push(String(url)); return stub(url, ...rest); };
+  await S.callTool('search_messages', { query: 'x', limit: 50 });
+  const search = urls.find((u) => u.includes('/v1/messages/search'));
+  assert.equal(new URL(search).searchParams.get('limit'), '20');
+}));
+
+test('atomic write: the tmp file is per-process, so two processes never share one', () => withLedger(async () => {
+  const origWrite = fs.writeFileSync;
+  const paths = [];
+  fs.writeFileSync = (...a) => { paths.push(String(a[0])); return origWrite(...a); };
+  try { S.advancePosition('c1', '10'); } finally { fs.writeFileSync = origWrite; }
+  assert.deepEqual(paths, [`${S.positionsPath()}.${process.pid}.tmp`]);
+}));

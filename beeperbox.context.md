@@ -161,7 +161,7 @@ Fetch the most recent messages from one chat. Messages are ordered oldest-first 
 
 Full-text search across all messages in all chats. Hits include `chat_id` + `network` so no second lookup is needed to know which conversation a result belongs to.
 
-**Arguments:** `{query: string, limit?: integer(1..100) = 20}`.
+**Arguments:** `{query: string, limit?: integer(1..20) = 20}`. Beeper rejects a search limit above 20; a larger value is capped.
 **Returns:** array of `Message`.
 **Caveat:** Beeper Desktop only live-syncs the top ~20 most active chats. Older chats may not be searchable until they're pinned or scrolled into view.
 
@@ -195,7 +195,7 @@ while (true) {
 
 **Includes your own messages on purpose.** `sender.is_self` may be `true` — the owner messaging themselves in Note to self is a real inbound signal (often the command channel for an assistant). **To stop an agent from answering its own sends, branch on `source`, not `is_self`** (see the Message schema below): `source: "api"` means *this* beeperbox sent it via `send_message`/`note_to_self` — skip it; `source: "external"` is everything else, the human owner's own messages included.
 
-**Bounds (same as the rest of the API):** the inbox scan only sees Beeper's live-synced ~20 most-active chats (pin or `search_messages` for the long tail). `has_more: true` means there are *immediately fetchable* messages beyond this page — keep polling (the cursor advances) until it's `false`, then sleep. **Residual:** beeperbox fetches up to the newest 100 messages per chat per poll; if a single chat receives **more than 100** messages between two of your polls, the oldest of that burst can be missed (Beeper's messages endpoint returns only the newest N with no backward paging). Poll often enough that no chat exceeds ~100 between polls, or backfill that chat with `read_chat` / `search_messages`. The response gains `gaps: [chat_id,…]` (only when non-empty) when a chat's full 100-message window never reaches the cursor — those chats may have skipped messages.
+**Bounds (same as the rest of the API):** the inbox scan only sees Beeper's live-synced ~20 most-active chats (pin or `search_messages` for the long tail). `has_more: true` means there are *immediately fetchable* messages beyond this page — keep polling (the cursor advances) until it's `false`, then sleep. **Residual:** beeperbox fetches up to the newest 100 messages per chat per poll; if a single chat receives **more than 100** messages between two of your polls, the oldest of that burst can be missed. Poll often enough that no chat exceeds ~100 between polls, or backfill that chat with `read_chat` / `search_messages`. The response gains `gaps: [chat_id,…]` (only when non-empty) when a chat's full 100-message window never reaches the cursor (i.e. it has more than 100 new messages) — those chats may have skipped messages.
 
 ### `send_message`
 

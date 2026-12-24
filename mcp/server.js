@@ -809,7 +809,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         query: { type: 'string', description: 'The text to search for. Plain text — no special operators.', minLength: 1 },
-        limit: { type: 'integer', description: 'Max messages to return (default 20)', default: 20, minimum: 1, maximum: 100 },
+        limit: { type: 'integer', description: 'Max messages to return (default 20, max 20: Beeper rejects more)', default: 20, minimum: 1, maximum: 20 },
       },
       required: ['query'],
       additionalProperties: false,
@@ -901,13 +901,13 @@ const TOOLS = [
 async function pollMessages(args) {
   const cur = decodeCursor(args.cursor); // null ⇒ seed mode
   const page = Math.min(Math.max(args.limit || 50, 1), 100);
-  // Fetch the Beeper max (100) per chat, NOT `page`: the fetch window must
+  // Read up to 100 messages per chat, NOT `page`: the fetch window must
   // exceed the delivery page so that a chat with more than `page` new
   // messages is delivered across successive polls via the cursor, rather
   // than the cursor jumping to the newest and stranding the older ones.
-  // (Residual: a single chat receiving >100 messages between two polls can
-  // still lose the oldest of that burst — Beeper's messages endpoint only
-  // returns the newest N with no backward paging. Documented in the GUIDE.)
+  // /messages has no limit parameter (~20 per page), so fetchMessages follows
+  // its cursors. (Residual: a chat with more than 100 new messages between two
+  // polls is only flagged in `gaps`. Documented in the GUIDE.)
   const fetchLimit = 100;
   const accounts = await getAccountMap();
 
@@ -963,15 +963,15 @@ async function pollMessages(args) {
   const fresh = [];
   const gaps = [];
   for (const c of candidates) {
-    const msgRaw = await beeperFetch(`/v1/chats/${encodeURIComponent(c.id)}/messages?limit=${fetchLimit}`);
-    const mlist = unwrapList(msgRaw, 'messages');
+    // Strictly older, so same-millisecond ties at the cursor stay in scope.
+    const mlist = await fetchMessages(c.id, fetchLimit, (m) => m.timestamp && m.timestamp < cur.ts);
     let allAfter = mlist.length > 0;
     for (const m of mlist.map((x) => normalizeMessage(x, c))) {
       if (isAfterCursor(m, cur)) fresh.push(m);
       else allAfter = false;
     }
     // A full window that never reaches back to the cursor: older new messages
-    // in this chat may have been skipped (Beeper pages newest-only).
+    // in this chat may have been skipped (paging stops at fetchLimit).
     if (mlist.length >= fetchLimit && allAfter) gaps.push(c.id);
   }
 
@@ -1031,7 +1031,7 @@ function loadPositions() {
 // each caller decides how to degrade.
 function writeJsonAtomic(file, obj) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp`;
+  const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(obj), { mode: 0o600 });
   fs.renameSync(tmp, file);
 }
@@ -1061,8 +1061,8 @@ function advancePosition(chatID, sortKey, { persist = true } = {}) {
 
 // A chat's messages newest-first, following oldestCursor until `max` are held or
 // Beeper has no more (the route has no limit parameter; pages are ~20-25). With
-// `stopAt`, stop after a page that reaches back to that sortKey.
-async function fetchMessages(chatID, max, stopAt) {
+// `reached`, stop after a page holding a raw message it returns true for.
+async function fetchMessages(chatID, max, reached) {
   const base = `/v1/chats/${encodeURIComponent(chatID)}/messages`;
   const items = [];
   let url = base;
@@ -1071,7 +1071,7 @@ async function fetchMessages(chatID, max, stopAt) {
     const page = unwrapList(raw, 'messages');
     items.push(...page);
     if (!page.length || raw.hasMore !== true || !raw.oldestCursor) break;
-    if (stopAt !== undefined && page.some((m) => isSortKey(m.sortKey) && !sortKeyGt(m.sortKey, stopAt))) break;
+    if (reached && page.some(reached)) break;
     url = `${base}?cursor=${encodeURIComponent(raw.oldestCursor)}&direction=before`;
   }
   return items;
@@ -1095,7 +1095,8 @@ async function memberUnread(chatID, own, opts) {
     return { count: 0, capped: false };
   }
   // One past the page tells "exactly 50 newer" from "more than 50".
-  const items = await fetchMessages(chatID, AGENT_UNREAD_PAGE + 1, position);
+  const items = await fetchMessages(chatID, AGENT_UNREAD_PAGE + 1,
+    (m) => isSortKey(m.sortKey) && !sortKeyGt(m.sortKey, position));
   const newer = items.filter((m) => isSortKey(m.sortKey) && sortKeyGt(m.sortKey, position));
   return {
     count: newer.slice(0, AGENT_UNREAD_PAGE).filter((m) => !m.isSender).length,
@@ -1184,8 +1185,8 @@ async function callTool(name, args) {
 
     case 'list_inbox': {
       const limit = Math.min(Math.max(args.limit || 20, 1), 100);
-      // Beeper returns ~25 items minimum regardless of ?limit=, so we fetch
-      // at least that many, then slice client-side after note-to-self filter.
+      // Fetch at least 25 so a small `limit` can still be filled after the
+      // note-to-self filter, then slice client-side.
       const [accounts, raw] = await Promise.all([
         getAccountMap(),
         beeperFetch(`/v1/chats?limit=${Math.max(limit, 25)}`),
@@ -1199,7 +1200,7 @@ async function callTool(name, args) {
 
     case 'search_messages': {
       if (!args.query) throw rpcError(-32602, 'search_messages requires query');
-      const limit = Math.min(Math.max(args.limit || 20, 1), 100);
+      const limit = Math.min(Math.max(args.limit || 20, 1), 20);
       const [accounts, raw] = await Promise.all([
         getAccountMap(),
         beeperFetch(`/v1/messages/search?query=${encodeURIComponent(args.query)}&limit=${limit}`),
