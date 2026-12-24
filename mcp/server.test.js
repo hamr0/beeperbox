@@ -1467,6 +1467,26 @@ test('send_message keep_unread: pre-send GET failure still sends; kept_unread fa
   assert.match(r.keep_unread_warning, /503/);
 }));
 
+test('send_message to a merged chat: re-flags the addressed chat and advances both positions', () => withLedger(async () => {
+  const calls = [];
+  global.fetch = async (url, init = {}) => {
+    const u = String(url).replace(/^https?:\/\/[^/]+/, '');
+    const method = init.method || 'GET';
+    calls.push(`${method} ${u}`);
+    const ok = (body) => ({ ok: true, status: 200, text: async () => JSON.stringify(body) });
+    if (method === 'POST' && u.endsWith('/messages')) return ok({ chatID: 'member1', pendingMessageID: 'p1' });
+    if (method === 'GET' && u.endsWith('/messages/p1')) return ok({ id: 'final1', sortKey: '100' });
+    if (method === 'GET' && u === '/v1/chats/merged1') return ok({ id: 'merged1', unreadCount: 1 });
+    return ok({});
+  };
+  S.advancePosition('merged1', '10');
+  const r = await S.callTool('send_message', { chat_id: 'merged1', text: 'hi', keep_unread: true });
+  assert.deepEqual(calls.filter((k) => k.endsWith('/unread')), ['POST /v1/chats/merged1/unread']);
+  assert.deepEqual(S.loadPositions(), { merged1: '100', member1: '100' });
+  assert.equal(r.chat_id, 'member1');
+  assert.equal(r.kept_unread, true);
+}));
+
 test('normalizeChat: marked_unread maps raw.isMarkedUnread, false when missing', () => {
   assert.equal(S.normalizeChat({ id: 'a', isMarkedUnread: true }, {}).marked_unread, true);
   assert.equal(S.normalizeChat({ id: 'a', isMarkedUnread: false }, {}).marked_unread, false);
@@ -1526,6 +1546,39 @@ test('agent unread: seeds from lastReadMessageSortKey, persists, and counts non-
   assert.deepEqual(readPos(), { c1: '10' });
 }));
 
+// Only the /v1/chats LIST route carries `preview` (a single-chat GET does not),
+// so preview seeding is exercised through list_unread.
+test('agent unread: a chat Beeper says is read seeds from preview.sortKey, not a lagging read marker', () => withLedger(async () => {
+  const calls = stubAgent({ chats: [chatRaw({ preview: { sortKey: '13' } })], msgs: { c1: [msg(13), msg(12), msg(11), msg(10)] } });
+  assert.deepEqual(await S.callTool('list_unread', {}), []);   // unread 0 and agent count 0
+  assert.ok(!calls.some((k) => k.includes('/messages?')));
+  assert.deepEqual(readPos(), { c1: '13' });
+}));
+
+test('agent unread: get_chat on a read chat with no preview seeds from the newest message page sortKey', () => withLedger(async () => {
+  const calls = stubAgent({ chats: [chatRaw()], msgs: { c1: [msg(13), msg(12), msg(11), msg(10)] } });
+  const c = await S.callTool('get_chat', { chat_id: 'c1' });
+  assert.equal(c.agent_unread_count, 0);
+  assert.ok(!('agent_unread_capped' in c));
+  assert.deepEqual(readPos(), { c1: '13' });
+  assert.equal(calls.filter((k) => k.includes('/messages?')).length, 1);
+}));
+
+test('agent unread: a read chat whose preview is below the read marker seeds from the marker', () => withLedger(async () => {
+  stubAgent({ chats: [chatRaw({ preview: { sortKey: '9' } })], msgs: {} });
+  await S.callTool('list_unread', {});
+  assert.deepEqual(readPos(), { c1: '10' });
+}));
+
+test('agent unread: an unread or flagged chat still seeds from lastReadMessageSortKey', () => withLedger(async () => {
+  for (const o of [{ unreadCount: 2 }, { isMarkedUnread: true }]) {
+    fs.rmSync(posFile(), { force: true }); S._resetLedger();
+    stubAgent({ chats: [chatRaw({ preview: { sortKey: '12' }, ...o })], msgs: { c1: [msg(12), msg(11), msg(10)] } });
+    assert.equal((await S.callTool('list_unread', {}))[0].agent_unread_count, 2);
+    assert.deepEqual(readPos(), { c1: '10' });
+  }
+}));
+
 test('agent unread: missing lastReadMessageSortKey does not seed; falls back to unread_count', () => withLedger(async () => {
   const calls = stubAgent({ chats: [chatRaw({ unreadCount: 4, lastReadMessageSortKey: undefined })], msgs: {} });
   const c = await S.callTool('get_chat', { chat_id: 'c1' });
@@ -1535,7 +1588,7 @@ test('agent unread: missing lastReadMessageSortKey does not seed; falls back to 
 }));
 
 test('agent unread: sortKeys compare numerically ("9" < "10"), not as strings', () => withLedger(async () => {
-  stubAgent({ chats: [chatRaw({ lastReadMessageSortKey: '9' })], msgs: { c1: [msg(10)] } });
+  stubAgent({ chats: [chatRaw({ unreadCount: 1, lastReadMessageSortKey: '9' })], msgs: { c1: [msg(10)] } });
   assert.equal((await S.callTool('get_chat', { chat_id: 'c1' })).agent_unread_count, 1);
   S.advancePosition('c1', '10');
   S.advancePosition('c1', '9');                    // string compare would move this "forward"
@@ -1560,14 +1613,23 @@ test('agent unread: preview at/below position means count 0 with NO messages fet
 
 test('agent unread: full page all newer than position and hasMore -> capped:true with the number', () => withLedger(async () => {
   const many = Array.from({ length: 25 }, (_, i) => msg(100 - i));
-  stubAgent({ chats: [chatRaw()], msgs: { c1: many }, hasMore: true });
+  stubAgent({ chats: [chatRaw({ unreadCount: 1 })], msgs: { c1: many }, hasMore: true });
   const c = await S.callTool('get_chat', { chat_id: 'c1' });
   assert.equal(c.agent_unread_count, 25);
   assert.equal(c.agent_unread_capped, true);
 }));
 
+test('agent unread: all-newer page without hasMore is not capped, whatever its size', () => withLedger(async () => {
+  for (const n of [20, 50]) {
+    stubAgent({ chats: [chatRaw({ unreadCount: 1 })], msgs: { c1: Array.from({ length: n }, (_, i) => msg(100 - i)) } });
+    const c = await S.callTool('get_chat', { chat_id: 'c1' });
+    assert.equal(c.agent_unread_count, n);
+    assert.ok(!('agent_unread_capped' in c), `capped at ${n}`);
+  }
+}));
+
 test('agent unread: page reaching back to the position is not capped even with hasMore', () => withLedger(async () => {
-  stubAgent({ chats: [chatRaw()], msgs: { c1: [msg(12), msg(10)] }, hasMore: true });
+  stubAgent({ chats: [chatRaw({ unreadCount: 1 })], msgs: { c1: [msg(12), msg(10)] }, hasMore: true });
   const c = await S.callTool('get_chat', { chat_id: 'c1' });
   assert.equal(c.agent_unread_count, 1);
   assert.ok(!('agent_unread_capped' in c));

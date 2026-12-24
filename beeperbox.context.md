@@ -276,8 +276,8 @@ Two normalized shapes. Learn them once and every tool returns the same thing.
 | `last_message_at` | ISO 8601. Use for recency sorting. |
 | `unread_count` | Integer. Prioritization signal. |
 | `marked_unread` | Boolean. True when the chat is manually flagged unread (Beeper "mark as unread"), even if `unread_count` is 0. |
-| `agent_unread_count` | Integer, on `get_chat` and `list_unread` only (not `list_inbox`, not note-to-self). The agent's own unread count: messages from others after the agent's position in this chat, independent of the human's Beeper read state. The position starts at Beeper's read marker and moves forward on `read_chat` and `send_message`; `poll_messages`, the webhook and `list_*` never move it. Stored as one sortKey per chat in `agent-positions.json` beside the sent-ledger. |
-| `agent_unread_capped` | Only present (`true`) when `agent_unread_count` is a lower bound: the newest page was all unread and more messages exist. |
+| `agent_unread_count` | Integer, on `get_chat` and `list_unread` only (not `list_inbox`, not note-to-self). The agent's own unread count: messages from others after the agent's position in this chat, independent of the human's Beeper read state. The position starts at Beeper's read marker (at the newest message if Beeper says the chat is read) and moves forward on `read_chat` and `send_message`; `poll_messages`, the webhook and `list_*` never move it. Stored as one sortKey per chat in `agent-positions.json` beside the sent-ledger. |
+| `agent_unread_capped` | Only present (`true`) when `agent_unread_count` is a lower bound: beeperbox reads one page (Beeper returns ~20-25 messages per request), that page was all unread and more messages exist. |
 
 ### `Message`
 
