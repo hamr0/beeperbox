@@ -321,16 +321,16 @@ Two normalized shapes. Learn them once and every tool returns the same thing.
 
 The MCP tools are the supported surface, but you can hit Beeper's raw `/v1/*` API on `:23373` directly (see the curl/Node/Python snippets in [docs/GUIDE.md](docs/GUIDE.md)). If you do, you are responsible for the same quirks the MCP layer absorbs for you. These are the canonical rules — match them and a raw consumer behaves identically to the MCP tools.
 
-### Pagination floor — `?limit=N` is a *lower* bound, not an upper one
+### Pagination — `/messages` has no `limit` parameter
 
-`GET /v1/chats?limit=N` and `GET /v1/chats/{chatID}/messages?limit=N` return **~25 items minimum regardless of `N`**. Asking for `limit=3` still returns ~25. The MCP layer over-fetches `max(N, 25)` then **slices to `N` client-side**; a raw consumer that trusts the count will over-read. Always slice yourself after the fetch.
+`GET /v1/chats?limit=N` honours `N` (1-200, default 25). `GET /v1/chats/{chatID}/messages` takes only `cursor` and `direction`: `?limit=` is ignored and you get one page (20 items measured), newest first, with `hasMore` / `oldestCursor`. To get more, page older with `?cursor=<oldestCursor>&direction=before` until you have enough, then slice to `N`, as `read_chat` does.
 
 ### Enumerating new messages — the cursor pattern (what `poll_messages` does)
 
 There is **no server-side cursor or `since=` param** on the raw API; it is request/response only. `poll_messages` synthesizes a cursor client-side, and a raw consumer can reproduce it exactly:
 
 1. **Discover changed chats.** `GET /v1/chats?limit=100`, read each chat's `lastActivity` (ISO 8601). Only chats whose `lastActivity` is `>=` your last high-water timestamp can hold new messages — skip the rest.
-2. **Page each candidate.** `GET /v1/chats/{chatID}/messages?limit=50` (newest-first). Keep messages whose `timestamp` is **strictly after** your cursor.
+2. **Page each candidate.** `GET /v1/chats/{chatID}/messages` (newest-first, one page; page older as above until you reach your cursor). Keep messages whose `timestamp` is **strictly after** your cursor.
 3. **Dedup same-millisecond ties by id.** Track the message ids seen *at* your high-water timestamp; a message is new iff `timestamp > cursorTs` **or** (`timestamp === cursorTs` **and** its id wasn't already seen). This is the off-by-one that bites hand-rolled pollers — without the id set, two messages in the same millisecond will drop one or replay one.
 4. **Advance the cursor** to the newest `(timestamp, ids@timestamp)` you delivered. Persist it; it's restart-safe.
 
@@ -418,7 +418,7 @@ Density rule of thumb: ~500MB RAM idle + ~800MB active per instance. 1GB VPS fit
 - Pin the chat in Beeper Desktop (via noVNC) — pinned chats stay in live sync regardless of activity
 - Use `search_messages` for older history — Beeper has a separate search backend that covers more ground than the live sync
 
-**`?limit=N` is lower-bounded.** Beeper's raw API returns ~25 items minimum from `/v1/chats` regardless of the `limit` param. beeperbox's MCP tools slice client-side to honor your requested limit — no workaround needed at the MCP layer.
+**Raw `/messages` ignores `?limit=`.** It returns one page with `hasMore` / `oldestCursor` (see [Raw `/v1/` contract](#raw-v1-contract-for-direct-api-consumers)); `/v1/chats` does honour `limit`. `read_chat` pages for you to honor your requested limit.
 
 **Note-to-self detection is heuristic for inbox filtering, deterministic for sending.** Inbox-side, a chat is classified as note-to-self when `participants.total === 1` AND `participants.items[0].isSelf === true` — this catches both Beeper-native Note to self and per-platform saved-messages chats (Telegram Saved Messages, WhatsApp "Send to yourself", etc.), so any single-self chat is correctly filtered out of `list_inbox` / `list_unread`. The `note_to_self` write tool is stricter: it requires the resolved chat to live on the Beeper-native matrix account so agent self-notes can't accidentally post into Telegram Saved Messages. If no matrix single-self chat exists (unusual setup), it falls back to any single-self chat rather than failing — open Beeper Desktop and verify the Beeper-native "Note to self" chat exists if you see unexpected routing.
 
