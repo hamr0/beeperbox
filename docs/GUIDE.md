@@ -603,13 +603,15 @@ EOF
   "mcpServers": {
     "beeperbox": {
       "command": "docker",
-      "args": ["exec", "-i", "beeperbox", "node", "/opt/mcp/server.js", "--stdio"]
+      "args": ["exec", "-i", "-e", "XDG_CONFIG_HOME=/root/.config/beeperbox-stdio", "beeperbox", "node", "/opt/mcp/server.js", "--stdio"]
     }
   }
 }
 ```
 
 The client spawns a fresh server process per session; stdio becomes the protocol channel and the MCP server inherits the container's `BEEPER_TOKEN` env automatically.
+
+Each beeperbox process needs its own config dir: the sent-ledger (echo-guard), agent positions and webhook state are per process, and two processes on one dir lose entries. The `-e XDG_CONFIG_HOME=…` above keeps the stdio process apart from the container's HTTP server (inside the persisted volume); give each further stdio client running at the same time its own name, and if you set `BEEPERBOX_SENT_LEDGER`, override that per process too, since it wins over `XDG_CONFIG_HOME`.
 
 **HTTP transport (remote agents, web, no-code tools)** — point your client at `http://localhost:23375` (or the appropriate host/IP if you've tunneled it). No configuration needed beyond the URL — the same server handles both transports out of one file.
 
@@ -624,14 +626,14 @@ curl -s -X POST http://localhost:23375 \
 
 # any tool via stdio from the host
 echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
-  | docker exec -i beeperbox node /opt/mcp/server.js --stdio
+  | docker exec -i -e XDG_CONFIG_HOME=/root/.config/beeperbox-stdio beeperbox node /opt/mcp/server.js --stdio
 ```
 
 ---
 
 ## Webhook (opt-in, experimental)
 
-If you'd rather be woken than poll, set `BEEPERBOX_WEBHOOK_URL`. beeperbox then runs an internal `poll_messages` loop (its own cursor, persisted to `webhook-state.json` beside the sent-ledger, so it survives restarts) and POSTs one request per batch of new messages. Unset, the feature is fully off and nothing else changes.
+If you'd rather be woken than poll, set `BEEPERBOX_WEBHOOK_URL`. beeperbox then runs an internal `poll_messages` loop (its own cursor, persisted to `webhook-state.json` beside the sent-ledger, so it survives restarts) and POSTs one request per batch of new messages. Unset, the feature is fully off and nothing else changes. The webhook runs only with the HTTP transport (`--stdio` processes don't start it).
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -686,6 +688,8 @@ On boot it logs a one-line reachability verdict so a bad token or unreachable Be
   }
 }
 ```
+
+Each beeperbox process needs its own config dir, so if two clients run `npx beeperbox` on one host, set a different `XDG_CONFIG_HOME` for each.
 
 **Env contract** (all optional except `BEEPER_TOKEN`):
 

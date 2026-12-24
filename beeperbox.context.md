@@ -49,6 +49,8 @@ The raw HTTP API (`http://localhost:23373/v1/*`) exposes ~20 more operations —
 
 Stdio is the canonical MCP transport for clients that spawn the server as a subprocess. Each client gets its own fresh process with the container's env automatically inherited.
 
+Each beeperbox process needs its own config dir: the sent-ledger (echo-guard), agent positions and webhook state are per process, and two processes on one dir lose entries. The `-e XDG_CONFIG_HOME=…` below keeps the stdio process apart from the container's HTTP server (inside the persisted volume); give each further stdio client running at the same time its own name, and if you set `BEEPERBOX_SENT_LEDGER`, override that per process too, since it wins over `XDG_CONFIG_HOME`.
+
 ### Claude Code / Claude Desktop
 
 Add to `~/.claude/mcp.json` (or `~/.config/claude/mcp.json`):
@@ -58,7 +60,7 @@ Add to `~/.claude/mcp.json` (or `~/.config/claude/mcp.json`):
   "mcpServers": {
     "beeperbox": {
       "command": "docker",
-      "args": ["exec", "-i", "beeperbox", "node", "/opt/mcp/server.js", "--stdio"]
+      "args": ["exec", "-i", "-e", "XDG_CONFIG_HOME=/root/.config/beeperbox-stdio", "beeperbox", "node", "/opt/mcp/server.js", "--stdio"]
     }
   }
 }
@@ -77,7 +79,7 @@ bareagent's `src/mcp-bridge.js` auto-discovers MCP servers from standard IDE con
   "mcpServers": {
     "beeperbox": {
       "command": "docker",
-      "args": ["exec", "-i", "beeperbox", "node", "/opt/mcp/server.js", "--stdio"]
+      "args": ["exec", "-i", "-e", "XDG_CONFIG_HOME=/root/.config/beeperbox-stdio", "beeperbox", "node", "/opt/mcp/server.js", "--stdio"]
     }
   }
 }
@@ -540,7 +542,7 @@ This replaces the hand-rolled "diff `list_inbox` against last-seen, dedup, track
 
 ## Webhook (opt-in, experimental)
 
-Off unless `BEEPERBOX_WEBHOOK_URL` is set; the 12 tools and `poll_messages` are unchanged. An in-process loop polls with its own persisted cursor (`BEEPERBOX_WEBHOOK_STATE`, default `webhook-state.json` next to the sent-ledger) and POSTs one Standard Webhooks request per batch of new, non-`source:"api"` messages.
+Off unless `BEEPERBOX_WEBHOOK_URL` is set; the 12 tools and `poll_messages` are unchanged. An in-process loop polls with its own persisted cursor (`BEEPERBOX_WEBHOOK_STATE`, default `webhook-state.json` next to the sent-ledger) and POSTs one Standard Webhooks request per batch of new, non-`source:"api"` messages. The webhook runs only with the HTTP transport (`--stdio` processes don't start it).
 
 - Env: `BEEPERBOX_WEBHOOK_URL` (https, or http to loopback only; no `user:pass@` credentials), `BEEPERBOX_WEBHOOK_SECRET` (`whsec_<base64>`, required unless loopback), `BEEPERBOX_WEBHOOK_INTERVAL_MS` (default 10000, floor 1000), `BEEPERBOX_WEBHOOK_MODE` (`ping` default | `full`). Invalid config exits at startup.
 - Payload: `{"type":"messages.new","timestamp","data":{"chats":[{chat_id,network,count,latest_at,message_ids,possible_gap?}]}}`; `full` adds `data.messages` (normalized Message objects) and falls back to the ping shape (`messages_omitted: true`) when a batch would exceed 64 KiB. `ping` carries no text/attachments/sender.

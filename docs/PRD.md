@@ -128,7 +128,7 @@ The full upstream `/v1/*` API, reachable on `:23373` with `Authorization: Bearer
 A single-file, zero-dependency Node server wrapping the raw API. Two interchangeable transports in one process, selected at startup:
 
 - **HTTP** (default, always on): JSON-RPC 2.0 over POST on `:23375`. For remote agents, cross-container setups, cloud runtimes.
-- **stdio** (on demand): newline-delimited JSON-RPC over stdin/stdout (stdout reserved for protocol, logs to stderr), via `docker exec -i beeperbox node /opt/mcp/server.js --stdio` (here `beeperbox` is the default container name — use your `BEEPERBOX_CONTAINER_NAME` if you overrode it for a multi-instance host). For local MCP clients (Claude Code, Cursor, Cline, Continue, bareagent).
+- **stdio** (on demand): newline-delimited JSON-RPC over stdin/stdout (stdout reserved for protocol, logs to stderr), via `docker exec -i -e XDG_CONFIG_HOME=/root/.config/beeperbox-stdio beeperbox node /opt/mcp/server.js --stdio` (here `beeperbox` is the default container name — use your `BEEPERBOX_CONTAINER_NAME` if you overrode it for a multi-instance host). For local MCP clients (Claude Code, Cursor, Cline, Continue, bareagent).
 
 Both transports also run **standalone in lite mode** — `npx beeperbox` (HTTP) or `npx beeperbox --stdio` — against a Beeper Desktop the user supplies, with no container. It is the same file, so the tool surface and version are identical; a startup preflight (§5.3) replaces the container's healthcheck as the boot sanity check.
 

@@ -739,6 +739,36 @@ test('bearer guard: only the exact `Bearer <token>` header is accepted (401 for 
 const WH_KEY_B64 = Buffer.from('super-secret-key-bytes').toString('base64');
 const whEnv = (o) => ({ BEEPERBOX_WEBHOOK_URL: 'https://hooks.example.com/x?token=abc', BEEPERBOX_WEBHOOK_SECRET: 'whsec_' + WH_KEY_B64, ...o });
 
+// Real child server: startup wiring lives behind require.main, so only a spawn sees it.
+test('webhook: a --stdio process does not start the loop (HTTP transport only)', async () => {
+  const { spawn } = require('node:child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bb-stdio-'));
+  const child = spawn(process.execPath, [path.join(__dirname, 'server.js'), '--stdio'], {
+    env: {
+      ...process.env, XDG_CONFIG_HOME: dir, BEEPERBOX_SENT_LEDGER: '', BEEPERBOX_WEBHOOK_STATE: '',
+      BEEPERBOX_WEBHOOK_URL: 'http://127.0.0.1:9/hook', BEEPERBOX_WEBHOOK_SECRET: '', BEEPERBOX_WEBHOOK_MODE: '',
+      BEEPER_API: 'http://127.0.0.1:9', BEEPER_TOKEN: 'test-token', BEEPERBOX_PREFLIGHT: '0',
+    },
+    stdio: ['pipe', 'ignore', 'pipe'],
+  });
+  let err = '';
+  try {
+    // The startup lines are written in one tick; wait for the first, then let the rest arrive.
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`stdio server never became ready: ${err}`)), 10000);
+      child.stderr.on('data', (d) => {
+        err += d;
+        if (err.includes('stdio transport ready')) { clearTimeout(timer); setTimeout(resolve, 300); }
+      });
+    });
+    assert.doesNotMatch(err, /webhook on:/);
+    assert.match(err, /webhook: not started in --stdio mode/);
+  } finally {
+    child.kill();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('webhook config: unset or empty URL is off', () => {
   assert.equal(S.webhookConfig({}).enabled, false);
   assert.equal(S.webhookConfig({ BEEPERBOX_WEBHOOK_URL: '' }).enabled, false);

@@ -95,7 +95,7 @@ curl -X POST http://localhost:23375 -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
-For stdio from the container, use `docker exec -i beeperbox node /opt/mcp/server.js --stdio`. It works with Claude Code, Cursor, Cline, Continue, [bareagent](https://github.com/hamr0/bareagent) or any other MCP client.
+For stdio from the container, use `docker exec -i -e XDG_CONFIG_HOME=/root/.config/beeperbox-stdio beeperbox node /opt/mcp/server.js --stdio`. It works with Claude Code, Cursor, Cline, Continue, [bareagent](https://github.com/hamr0/bareagent) or any other MCP client.
 
 ## The MCP
 

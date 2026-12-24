@@ -1855,7 +1855,10 @@ if (require.main === module) {
   } else {
     startHttpTransport();
   }
-  if (webhookCfg.enabled) {
+  if (webhookCfg.enabled && process.argv.includes('--stdio')) {
+    // A client's stdio process beside the HTTP server would deliver every batch twice.
+    process.stderr.write('[beeperbox-mcp] webhook: not started in --stdio mode (runs with the HTTP server only)\n');
+  } else if (webhookCfg.enabled) {
     for (const n of webhookCfg.notes) process.stderr.write(`[beeperbox-mcp] webhook: ${n}\n`);
     process.stderr.write(`[beeperbox-mcp] webhook on: ${webhookCfg.host} interval=${webhookCfg.interval}ms mode=${webhookCfg.mode} signing=${webhookCfg.key ? 'on' : 'off'}\n`);
     startWebhookLoop(webhookCfg);
