@@ -611,7 +611,7 @@ EOF
 
 The client spawns a fresh server process per session; stdio becomes the protocol channel and the MCP server inherits the container's `BEEPER_TOKEN` env automatically.
 
-Each beeperbox process needs its own config dir: the sent-ledger (echo-guard), agent positions and webhook state are per process, and two processes on one dir lose entries. The `-e XDG_CONFIG_HOME=…` above keeps the stdio process apart from the container's HTTP server (inside the persisted volume); give each further stdio client running at the same time its own name, and if you set `BEEPERBOX_SENT_LEDGER`, override that per process too, since it wins over `XDG_CONFIG_HOME`. A process only knows its own sends, so send through the same process that polls or runs the webhook; otherwise the agent's replies arrive as `source:"external"` and the agent can answer itself.
+Each beeperbox process needs its own config dir: the sent-ledger (echo-guard), agent positions and webhook state are per process, and two processes on one dir lose entries. The `-e XDG_CONFIG_HOME=…` above keeps the stdio process apart from the container's HTTP server (inside the persisted volume); give each further stdio client running at the same time its own name, and if you set `BEEPERBOX_SENT_LEDGER`, override that per process too, since it wins over `XDG_CONFIG_HOME`.
 
 **HTTP transport (remote agents, web, no-code tools)** — point your client at `http://localhost:23375` (or the appropriate host/IP if you've tunneled it). No configuration needed beyond the URL — the same server handles both transports out of one file.
 
