@@ -755,7 +755,7 @@ const TOOLS = [
   },
   {
     name: 'get_chat',
-    description: 'Fetch metadata for one specific chat by ID. Returns the same Chat schema as list_inbox so the caller does not need to learn a second shape. Use this when you have a chat ID from a previous call (e.g. from list_inbox or search_messages) and need its current state — most often to check unread_count, last_message_at, or title before replying. Also carries agent_unread_count: your own unread count for this chat (messages from others since you last read_chat\'d or sent), independent of the human\'s Beeper read state; agent_unread_capped:true means the count is a lower bound (only one page of ~20-25 messages is read).',
+    description: 'Fetch metadata for one specific chat by ID. Returns the same Chat schema as list_inbox so the caller does not need to learn a second shape. Use this when you have a chat ID from a previous call (e.g. from list_inbox or search_messages) and need its current state — most often to check unread_count, last_message_at, or title before replying. Also carries agent_unread_count: your own unread count for this chat (messages from others since you last read_chat\'d or sent), independent of the human\'s Beeper read state; agent_unread_capped:true means the count is a lower bound.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1077,25 +1077,16 @@ async function fetchMessages(chatID, max, reached) {
 }
 
 // Agent unread for one RAW chat: messages with !isSender and sortKey > position.
-// No stored position → seed so the agent starts equal to Beeper. Chat Beeper
-// says is read: the newest known sortKey (read marker, which can lag, e.g. on
-// merged chats, or preview; a single-chat GET has no preview, so the newest of
-// the message page instead). Otherwise lastReadMessageSortKey. No seed at all:
-// fall back to Beeper's unread count for this call and store nothing.
-// Returns { count, capped } or null on failure.
+// No stored position → seed from Beeper's lastReadMessageSortKey (so the agent
+// starts equal to Beeper); if that is missing, fall back to Beeper's unread count
+// for this call and store nothing. Returns { count, capped } or null on failure.
 async function agentUnreadFor(raw, opts) {
   const pos = loadPositions();
-  const newest = (keys) => keys.filter(isSortKey).reduce((a, b) => (a === undefined || sortKeyGt(b, a) ? b : a), undefined);
   let position = pos[raw.id];
-  let seedFromPage = false;
   if (position === undefined) {
-    const read = (raw.unreadCount || 0) === 0 && raw.isMarkedUnread !== true;
-    seedFromPage = read && !isSortKey(raw.preview?.sortKey);
-    if (!seedFromPage) {
-      position = newest([raw.lastReadMessageSortKey, read ? raw.preview.sortKey : undefined]);
-      if (position === undefined) return { count: raw.unreadCount || 0, capped: false };
-      advancePosition(raw.id, position, opts);
-    }
+    if (!isSortKey(raw.lastReadMessageSortKey)) return { count: raw.unreadCount || 0, capped: false };
+    advancePosition(raw.id, raw.lastReadMessageSortKey, opts);
+    position = raw.lastReadMessageSortKey;
   }
   // The raw chat's `preview` is its newest message: nothing newer than the
   // position means nothing to count, so skip the fetch.
@@ -1105,10 +1096,6 @@ async function agentUnreadFor(raw, opts) {
   try {
     const msgRaw = await beeperFetch(`/v1/chats/${encodeURIComponent(raw.id)}/messages?limit=${AGENT_UNREAD_PAGE}`);
     const list = unwrapList(msgRaw, 'messages');
-    if (seedFromPage) {
-      advancePosition(raw.id, newest([raw.lastReadMessageSortKey, ...list.map((m) => m.sortKey)]), opts);
-      return { count: 0, capped: false };
-    }
     let count = 0;
     let allNewer = list.length > 0;
     for (const m of list) {
@@ -1116,11 +1103,9 @@ async function agentUnreadFor(raw, opts) {
       if (newer && !m.isSender) count++;
       if (!newer) allNewer = false;
     }
-    // Beeper returns ~20-25 messages per request (the route has no limit
-    // parameter in its spec) and only one page is read here. capped: the whole
-    // page is newer than the position and Beeper has more, so the count is a
-    // lower bound beyond that page.
-    const capped = allNewer && msgRaw.hasMore === true;
+    // Every fetched message is newer than the position and Beeper has more
+    // (or the page is full): older unread messages may exist beyond the page.
+    const capped = allNewer && (list.length >= AGENT_UNREAD_PAGE || msgRaw.hasMore === true);
     return { count, capped };
   } catch (e) {
     positionsLog(`unread count for ${raw.id} failed (${e.message})`);
@@ -1295,9 +1280,6 @@ async function callTool(name, args) {
       try {
         let sk = resolved.sortKey;
         if (!sk) sk = (await beeperFetch(`/v1/chats/${encodeURIComponent(chatID)}`))?.lastReadMessageSortKey;
-        // A merged chat routes to a member chat: advance the chat the agent
-        // addressed, and the returned one (canonical id) when they differ.
-        advancePosition(args.chat_id, sk);
         advancePosition(chatID, sk);
       } catch { /* position stays where it was */ }
       const result = {
@@ -1313,7 +1295,7 @@ async function callTool(name, args) {
         if (wasUnread) {
           // Best-effort, once: the send already happened, so never throw/retry/resend.
           try {
-            await beeperFetch(`/v1/chats/${encodeURIComponent(args.chat_id)}/unread`, { method: 'POST', body: {} });
+            await beeperFetch(`/v1/chats/${encodeURIComponent(chatID)}/unread`, { method: 'POST', body: {} });
             kept = true;
           } catch (e) {
             keepWarning = `could not re-flag chat unread: ${e.message}`;

@@ -539,8 +539,8 @@ Chat:
   marked_unread    boolean (manually flagged unread; list_unread includes these)
   agent_unread_count    integer (get_chat / list_unread only): YOUR unread count, independent of the human's Beeper read state;
                         read_chat (to the newest message, regardless of limit) and send_message move your position forward, poll_messages / webhook / list_* never do.
-                        One sortKey per chat in agent-positions.json beside sent-ledger.json; starts at Beeper's read marker (at the newest message if Beeper says the chat is read).
-  agent_unread_capped   true only when agent_unread_count is a lower bound (the one page read, ~20-25 messages, is all unread; more exist)
+                        One sortKey per chat in agent-positions.json beside sent-ledger.json; starts at Beeper's read marker.
+  agent_unread_capped   true only when agent_unread_count is a lower bound (newest page all unread, more exist)
 
 Message:
   id               stable message identifier
