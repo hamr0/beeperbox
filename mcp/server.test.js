@@ -1467,7 +1467,7 @@ test('send_message keep_unread: pre-send GET failure still sends; kept_unread fa
   assert.match(r.keep_unread_warning, /503/);
 }));
 
-test('send_message to a merged chat: re-flags the addressed chat and advances both positions', () => withLedger(async () => {
+test('send_message to a merged chat: re-flags the addressed chat, advances only the member it was sent through', () => withLedger(async () => {
   const calls = [];
   global.fetch = async (url, init = {}) => {
     const u = String(url).replace(/^https?:\/\/[^/]+/, '');
@@ -1479,10 +1479,9 @@ test('send_message to a merged chat: re-flags the addressed chat and advances bo
     if (method === 'GET' && u === '/v1/chats/merged1') return ok({ id: 'merged1', unreadCount: 1 });
     return ok({});
   };
-  S.advancePosition('merged1', '10');
   const r = await S.callTool('send_message', { chat_id: 'merged1', text: 'hi', keep_unread: true });
   assert.deepEqual(calls.filter((k) => k.endsWith('/unread')), ['POST /v1/chats/merged1/unread']);
-  assert.deepEqual(S.loadPositions(), { merged1: '100', member1: '100' });
+  assert.deepEqual(S.loadPositions(), { member1: '100' });
   assert.equal(r.chat_id, 'member1');
   assert.equal(r.kept_unread, true);
 }));
@@ -1521,8 +1520,14 @@ function stubAgent(state) {
     if (method === 'GET' && /\/messages\/p1$/.test(u)) {
       return state.resolveFails ? { ok: false, status: 404, text: async () => 'nf' } : ok({ id: 'final1', sortKey: state.sentSortKey });
     }
-    let m = u.match(/\/v1\/chats\/([^/?]+)\/messages\?/);
-    if (m) return ok({ items: state.msgs[decodeURIComponent(m[1])] || [], hasMore: !!state.hasMore });
+    let m = u.match(/\/v1\/chats\/([^/?]+)\/messages(?:\?|$)/);
+    if (m) {
+      const all = state.msgs[decodeURIComponent(m[1])] || [];
+      if (!state.pageSize) return ok({ items: all, hasMore: !!state.hasMore });
+      const at = Number(new URL(u, 'http://x').searchParams.get('cursor') || 0);
+      const end = at + state.pageSize;
+      return ok({ items: all.slice(at, end), hasMore: end < all.length, oldestCursor: String(end) });
+    }
     m = u.match(/\/v1\/chats\/([^/?]+)$/);
     if (m) {
       if (state.chatGetFails) return { ok: false, status: 503, text: async () => 'down' };
@@ -1536,6 +1541,7 @@ function stubAgent(state) {
 const msg = (sortKey, isSender = false) => ({ id: `m${sortKey}`, chatID: 'c1', sortKey: String(sortKey), isSender, text: 't', type: 'TEXT', timestamp: T0 });
 const chatRaw = (o = {}) => ({ id: 'c1', title: 'one', accountID: 'matrix', unreadCount: 0, lastReadMessageSortKey: '10', ...o });
 const posFile = () => S.positionsPath();
+const isList = (k) => /^GET .*\/messages(\?|$)/.test(k);
 const readPos = () => JSON.parse(fs.readFileSync(posFile(), 'utf8'));
 
 test('agent unread: seeds from lastReadMessageSortKey, persists, and counts non-self messages after it', () => withLedger(async () => {
@@ -1546,49 +1552,16 @@ test('agent unread: seeds from lastReadMessageSortKey, persists, and counts non-
   assert.deepEqual(readPos(), { c1: '10' });
 }));
 
-// Only the /v1/chats LIST route carries `preview` (a single-chat GET does not),
-// so preview seeding is exercised through list_unread.
-test('agent unread: a chat Beeper says is read seeds from preview.sortKey, not a lagging read marker', () => withLedger(async () => {
-  const calls = stubAgent({ chats: [chatRaw({ preview: { sortKey: '13' } })], msgs: { c1: [msg(13), msg(12), msg(11), msg(10)] } });
-  assert.deepEqual(await S.callTool('list_unread', {}), []);   // unread 0 and agent count 0
-  assert.ok(!calls.some((k) => k.includes('/messages?')));
-  assert.deepEqual(readPos(), { c1: '13' });
-}));
-
-test('agent unread: get_chat on a read chat with no preview seeds from the newest message page sortKey', () => withLedger(async () => {
-  const calls = stubAgent({ chats: [chatRaw()], msgs: { c1: [msg(13), msg(12), msg(11), msg(10)] } });
-  const c = await S.callTool('get_chat', { chat_id: 'c1' });
-  assert.equal(c.agent_unread_count, 0);
-  assert.ok(!('agent_unread_capped' in c));
-  assert.deepEqual(readPos(), { c1: '13' });
-  assert.equal(calls.filter((k) => k.includes('/messages?')).length, 1);
-}));
-
-test('agent unread: a read chat whose preview is below the read marker seeds from the marker', () => withLedger(async () => {
-  stubAgent({ chats: [chatRaw({ preview: { sortKey: '9' } })], msgs: {} });
-  await S.callTool('list_unread', {});
-  assert.deepEqual(readPos(), { c1: '10' });
-}));
-
-test('agent unread: an unread or flagged chat still seeds from lastReadMessageSortKey', () => withLedger(async () => {
-  for (const o of [{ unreadCount: 2 }, { isMarkedUnread: true }]) {
-    fs.rmSync(posFile(), { force: true }); S._resetLedger();
-    stubAgent({ chats: [chatRaw({ preview: { sortKey: '12' }, ...o })], msgs: { c1: [msg(12), msg(11), msg(10)] } });
-    assert.equal((await S.callTool('list_unread', {}))[0].agent_unread_count, 2);
-    assert.deepEqual(readPos(), { c1: '10' });
-  }
-}));
-
 test('agent unread: missing lastReadMessageSortKey does not seed; falls back to unread_count', () => withLedger(async () => {
   const calls = stubAgent({ chats: [chatRaw({ unreadCount: 4, lastReadMessageSortKey: undefined })], msgs: {} });
   const c = await S.callTool('get_chat', { chat_id: 'c1' });
   assert.equal(c.agent_unread_count, 4);
   assert.ok(!fs.existsSync(posFile()));
-  assert.ok(!calls.some((k) => k.includes('/messages?')));
+  assert.ok(!calls.some(isList));
 }));
 
 test('agent unread: sortKeys compare numerically ("9" < "10"), not as strings', () => withLedger(async () => {
-  stubAgent({ chats: [chatRaw({ unreadCount: 1, lastReadMessageSortKey: '9' })], msgs: { c1: [msg(10)] } });
+  stubAgent({ chats: [chatRaw({ lastReadMessageSortKey: '9' })], msgs: { c1: [msg(10)] } });
   assert.equal((await S.callTool('get_chat', { chat_id: 'c1' })).agent_unread_count, 1);
   S.advancePosition('c1', '10');
   S.advancePosition('c1', '9');                    // string compare would move this "forward"
@@ -1608,28 +1581,80 @@ test('agent unread: preview at/below position means count 0 with NO messages fet
   const calls = stubAgent({ chats: [chatRaw({ preview: { sortKey: '10' } })], msgs: { c1: [msg(99)] } });
   const c = await S.callTool('get_chat', { chat_id: 'c1' });
   assert.equal(c.agent_unread_count, 0);
-  assert.ok(!calls.some((k) => k.includes('/messages?')));
+  assert.ok(!calls.some(isList));
 }));
 
-test('agent unread: full page all newer than position and hasMore -> capped:true with the number', () => withLedger(async () => {
-  const many = Array.from({ length: 25 }, (_, i) => msg(100 - i));
-  stubAgent({ chats: [chatRaw({ unreadCount: 1 })], msgs: { c1: many }, hasMore: true });
-  const c = await S.callTool('get_chat', { chat_id: 'c1' });
-  assert.equal(c.agent_unread_count, 25);
-  assert.equal(c.agent_unread_capped, true);
-}));
-
-test('agent unread: all-newer page without hasMore is not capped, whatever its size', () => withLedger(async () => {
-  for (const n of [20, 50]) {
-    stubAgent({ chats: [chatRaw({ unreadCount: 1 })], msgs: { c1: Array.from({ length: n }, (_, i) => msg(100 - i)) } });
+test('agent unread: counts across pages; capped only with more than 50 newer messages', () => withLedger(async () => {
+  for (const [n, count, capped, requests] of [[30, 30, false, 2], [50, 50, false, 3], [60, 50, true, 3]]) {
+    const newer = Array.from({ length: n }, (_, i) => msg(1000 - i));
+    const calls = stubAgent({ chats: [chatRaw()], msgs: { c1: [...newer, msg(10), msg(9)] }, pageSize: 25 });
     const c = await S.callTool('get_chat', { chat_id: 'c1' });
-    assert.equal(c.agent_unread_count, n);
-    assert.ok(!('agent_unread_capped' in c), `capped at ${n}`);
+    assert.equal(c.agent_unread_count, count, `count for ${n}`);
+    assert.equal(c.agent_unread_capped === true, capped, `capped for ${n}`);
+    assert.equal(calls.filter(isList).length, requests, `requests for ${n}`);
   }
 }));
 
+test('agent unread: a caught-up chat makes exactly one /messages request', () => withLedger(async () => {
+  const old = Array.from({ length: 80 }, (_, i) => msg(100 - i));
+  const calls = stubAgent({ chats: [chatRaw({ lastReadMessageSortKey: '100' })], msgs: { c1: old }, pageSize: 25 });
+  assert.equal((await S.callTool('get_chat', { chat_id: 'c1' })).agent_unread_count, 0);
+  assert.equal(calls.filter(isList).length, 1);
+}));
+
+test('read_chat limit 60 follows the cursors across 25-message pages', () => withLedger(async () => {
+  const all = Array.from({ length: 80 }, (_, i) => msg(100 - i));
+  const calls = stubAgent({ chats: [chatRaw()], msgs: { c1: all }, pageSize: 25 });
+  const out = await S.callTool('read_chat', { chat_id: 'c1', limit: 60 });
+  assert.equal(out.length, 60);
+  assert.equal(new Set(out.map((m) => m.id)).size, 60);
+  assert.equal(out[0].id, 'm41');   // oldest first
+  assert.equal(out[59].id, 'm100');
+  assert.deepEqual(calls.filter(isList).map((k) => k.split('/messages')[1]),
+    ['', '?cursor=25&direction=before', '?cursor=50&direction=before']);
+}));
+
+// Merged chat: it holds no messages and its members use very different sortKey ranges.
+const WA = 460000000000;
+const LI = 100000;
+const inChat = (chatID, sortKey, isSender) => ({ ...msg(sortKey, isSender), chatID });
+const merged = () => ({
+  chats: [
+    chatRaw({ id: 'merged1', unreadCount: 1, lastReadMessageSortKey: String(LI), merge: { chatIDs: ['wa', 'li'] } }),
+    chatRaw({ id: 'wa', lastReadMessageSortKey: String(WA) }),
+    chatRaw({ id: 'li', lastReadMessageSortKey: String(LI) }),
+  ],
+  msgs: {
+    wa: [inChat('wa', WA + 2), inChat('wa', WA + 1), inChat('wa', WA)],
+    li: [inChat('li', LI + 3), inChat('li', LI + 2), inChat('li', LI + 1), inChat('li', LI)],
+  },
+});
+
+test('merged chat: agent_unread_count is the sum of its members, each against its own marker', () => withLedger(async () => {
+  stubAgent(merged());
+  const c = await S.callTool('get_chat', { chat_id: 'merged1' });
+  assert.equal(c.agent_unread_count, 5);
+  assert.ok(!('agent_unread_capped' in c));
+  assert.deepEqual(readPos(), { wa: String(WA), li: String(LI) });
+}));
+
+test('merged chat: a failed member omits the agent count', () => withLedger(async () => {
+  stubAgent(merged());
+  const f = global.fetch;
+  global.fetch = async (url, init) => /\/chats\/li\/messages/.test(String(url)) ? { ok: false, status: 500, text: async () => 'x' } : f(url, init);
+  assert.ok(!('agent_unread_count' in await S.callTool('get_chat', { chat_id: 'merged1' })));
+}));
+
+test('merged chat: read_chat advances each member to its own newest', () => withLedger(async () => {
+  const state = merged();
+  state.msgs.merged1 = [inChat('wa', WA + 2), inChat('li', LI + 3), inChat('wa', WA + 1), inChat('li', LI + 2), { ...msg(7), chatID: undefined }];
+  stubAgent(state);
+  await S.callTool('read_chat', { chat_id: 'merged1' });
+  assert.deepEqual(readPos(), { wa: String(WA + 2), li: String(LI + 3) });
+}));
+
 test('agent unread: page reaching back to the position is not capped even with hasMore', () => withLedger(async () => {
-  stubAgent({ chats: [chatRaw({ unreadCount: 1 })], msgs: { c1: [msg(12), msg(10)] }, hasMore: true });
+  stubAgent({ chats: [chatRaw()], msgs: { c1: [msg(12), msg(10)] }, hasMore: true });
   const c = await S.callTool('get_chat', { chat_id: 'c1' });
   assert.equal(c.agent_unread_count, 1);
   assert.ok(!('agent_unread_capped' in c));
@@ -1643,7 +1668,7 @@ test('agent unread: note-to-self gets no agent fields', () => withLedger(async (
 test('agent unread: a failed messages fetch omits the field and never throws', () => withLedger(async () => {
   stubAgent({ chats: [chatRaw()], msgs: {} });
   const f = global.fetch;
-  global.fetch = async (url, init) => /\/messages\?/.test(String(url)) ? { ok: false, status: 500, text: async () => 'x' } : f(url, init);
+  global.fetch = async (url, init) => /\/messages(\?|$)/.test(String(url)) ? { ok: false, status: 500, text: async () => 'x' } : f(url, init);
   const c = await S.callTool('get_chat', { chat_id: 'c1' });
   assert.ok(!('agent_unread_count' in c));
 }));
@@ -1718,7 +1743,7 @@ test('list envelope unwrap: {messages:[...]} (no items) reaches read_chat and th
     const u = String(url).replace(/^https?:\/\/[^/]+/, '');
     const ok = (body) => ({ ok: true, status: 200, text: async () => JSON.stringify(body) });
     if (u.includes('/v1/accounts')) return ok([acct('matrix', 'Beeper')]);
-    if (/\/messages\?/.test(u)) return ok({ messages: [msg(12), msg(11)] });
+    if (/\/messages(\?|$)/.test(u)) return ok({ messages: [msg(12), msg(11)] });
     if (/\/v1\/chats\/c1$/.test(u)) return ok(c);
     return ok({ items: [c] });
   };
