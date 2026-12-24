@@ -1150,15 +1150,12 @@ async function callTool(name, args) {
     case 'read_chat': {
       if (!args.chat_id) throw rpcError(-32602, 'read_chat requires chat_id');
       const limit = Math.min(Math.max(args.limit || 20, 1), 100);
-      // Same Beeper-side minimum-page-size workaround as list_inbox: the API
-      // returns ~25 items regardless of ?limit=, so over-fetch then slice.
-      const [accounts, chatRaw, msgRaw] = await Promise.all([
+      const [accounts, chatRaw, list] = await Promise.all([
         getAccountMap(),
         beeperFetch(`/v1/chats/${encodeURIComponent(args.chat_id)}`),
-        beeperFetch(`/v1/chats/${encodeURIComponent(args.chat_id)}/messages?limit=${Math.max(limit, 25)}`),
+        fetchMessages(args.chat_id, limit),
       ]);
       const chat = normalizeChat(chatRaw, accounts);
-      const list = unwrapList(msgRaw, 'messages');
       // Beeper returns newest first; reverse so oldest comes first within the page
       // (more natural for an LLM building a conversation thread).
       const page = list.slice(0, limit);

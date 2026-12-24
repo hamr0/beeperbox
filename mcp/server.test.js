@@ -1531,7 +1531,7 @@ function stubAgent(state) {
     if (method === 'GET' && /\/messages\/p1$/.test(u)) {
       return state.resolveFails ? { ok: false, status: 404, text: async () => 'nf' } : ok({ id: 'final1', sortKey: state.sentSortKey });
     }
-    let m = u.match(/\/v1\/chats\/([^/?]+)\/messages\?/);
+    let m = u.match(/\/v1\/chats\/([^/?]+)\/messages(?:\?|$)/);
     if (m) return ok({ items: state.msgs[decodeURIComponent(m[1])] || [], hasMore: !!state.hasMore });
     m = u.match(/\/v1\/chats\/([^/?]+)$/);
     if (m) {
@@ -1686,7 +1686,7 @@ test('list envelope unwrap: {messages:[...]} (no items) reaches read_chat and th
     const u = String(url).replace(/^https?:\/\/[^/]+/, '');
     const ok = (body) => ({ ok: true, status: 200, text: async () => JSON.stringify(body) });
     if (u.includes('/v1/accounts')) return ok([acct('matrix', 'Beeper')]);
-    if (/\/messages\?/.test(u)) return ok({ messages: [msg(12), msg(11)] });
+    if (/\/messages(\?|$)/.test(u)) return ok({ messages: [msg(12), msg(11)] });
     if (/\/v1\/chats\/c1$/.test(u)) return ok(c);
     return ok({ items: [c] });
   };
@@ -1810,6 +1810,15 @@ test('pollMessages paging: a burst within one page costs one /messages request',
   assert.equal(r.messages.length, 5);
   assert.equal(calls.length, 1);
 }));
+
+test('read_chat paging: limit is honoured across pages, oldest-first; a small limit costs one request', () => pollPaged(() => withLedger(async () => {
+  const { calls } = stubPaged(5); // 45 messages: m5..m-39, pages of 20
+  const out = await S.callTool('read_chat', { chat_id: 'c1', limit: 40 });
+  assert.deepEqual(out.map((m) => m.id), Array.from({ length: 40 }, (_, i) => `m${i - 34}`));
+  calls.length = 0;
+  assert.equal((await S.callTool('read_chat', { chat_id: 'c1', limit: 5 })).length, 5);
+  assert.equal(calls.length, 1);
+})));
 
 test('search_messages: a limit above Beeper\'s maximum of 20 is capped, not forwarded', () => pollPaged(async () => {
   const urls = [];
