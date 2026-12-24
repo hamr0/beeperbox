@@ -275,6 +275,34 @@ Nothing is committed; beeperbox is feature-driven by real usage. Delivered from 
 - **Attachment reach — `attachments[]` + `download_asset`** *(shipped 0.7.0)* — multis needed to index files customers and the admin send (e.g. a PDF → FAQ). A normalized `Message` now surfaces each attachment's `src_url`, and `download_asset` returns the bytes (base64) through beeperbox's own `:23375` — so an MCP-only / remote deployment that doesn't publish the raw Beeper API on `:23373` can still read files. Boundary-correct: it proxies `GET /v1/assets/serve`, byte-capped to keep the JSON-RPC result bounded; it does not turn beeperbox into a file store.
 - **`poll_messages` watch primitive + `source` echo-guard** *(shipped 0.6.0)* — the first consumer-driven feature. [multis](https://github.com/hamr0/multis) was hand-rolling seed/poll/dedup against the raw API; beeperbox now exposes the cursor-based new-messages primitive and a send-origin marker natively. Boundary-correct: it adds the *ability* to watch, not a *policy* about when to poll, and it does not make beeperbox a streaming system (§3) — it's a better-shaped poll.
 
+### 11.1 In progress: unread via a message ledger and per-agent readers (v0.12.0)
+
+**Problem.** v0.11.0's agent unread position is Beeper's `sortKey`, which only orders messages inside one network's chat. Ranges differ per network (live: LinkedIn ~1e4–6e4, Matrix up to ~9e8, WhatsApp ~4.6e11), so a merged chat cannot hold one position. Every fix built on it (a position per member chat, fetching each member's newest message to mark read, then timeouts on those fetches) paid for that choice and was reverted on `fix/merged-unread`. Michael's #48 re-test bugs are open again: a merged-chat send, wrong counts on read merged chats, `capped` below 50, slow counts on a Pi. Also: the unread count asks `/messages` for 50 but Beeper has no limit parameter (~20 per page), so counts above one page are too low.
+
+**Design.**
+```
+Beeper ─▶ producer (pollMessages, with the ledger's own cursor) ─▶ ledger (append-only file)
+                                                                     │ read-only
+                    reader("default") · reader("multis") · reader("webhook")
+                    each stores only { chat → last entry number read }
+```
+- **Ledger.** One append-only file beside the sent-ledger. Its only writer is the producer step: run `pollMessages` with the ledger's cursor, append what it returns, save the cursor. Concurrent callers share one in-flight run. Each entry: our entry number (always increasing), message id, chat id, seen-time, sent-by-us. **No message text.**
+- **Reader.** A function of `agent_name` (default `"default"`), passed as an optional `agent_name` argument on `list_unread`, `get_chat`, `read_chat` and `send_message`. A reader stores only its own pointer per chat; it never changes the ledger and never moves another reader's pointer.
+- **Unread** = the reader's ledger entries for the chat after its pointer, not sent by us. A merged chat counts its member chats' entries.
+- **Mark read.** `read_chat` moves the pointer past the entries it returned; `send_message` moves it to the chat's newest entry. Neither makes an extra Beeper request.
+- **Freshness.** `list_unread` / `get_chat` run the producer step first: one chat list plus the chats that changed since the last run.
+- **Webhook** becomes the reader `"webhook"`: same at-least-once contract, no polling of its own.
+- **First run.** The ledger starts "from now"; a chat with no entries for a reader uses Beeper's own unread count until that reader first reads or sends there. The v0.11.0 `agent-positions.json` is moved aside, not converted.
+- **Pruning.** Entries every reader has passed, and entries older than 30 days, are dropped.
+
+**Go / no-go (module 0).** Run the producer into a ledger against live Beeper and compare each chat's ledger count with Beeper's. It must miss nothing beyond the existing 100-per-chat-per-run `gaps` rule. If it misses messages, stop and rethink.
+
+**Out of scope.** Reset or roll back a reader to a date; any new tool; changing `poll_messages`' public cursor; hiding member chats from `list_inbox`; Telegram's 8 vs 20.
+
+**Modules.** 0 producer + ledger with the live comparison · 1 reader + pointers + `agent_name` · 2 tools on the reader, old sortKey position code deleted · 3 webhook as a reader · 4 docs, CHANGELOG, release v0.12.0 (MINOR: a new optional argument and new runtime behaviour).
+
+**Open questions.** Whether the poll seed's `?limit=` request (also ignored by Beeper) affects the ledger's first run: checked in module 0.
+
 Candidates discussed, not built:
 
 - **Renovate/Dependabot** to bump the pinned Beeper digest via tested PRs.
