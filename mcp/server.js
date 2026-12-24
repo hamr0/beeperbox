@@ -945,8 +945,7 @@ async function pollMessages(args) {
     const ids = [];
     for (const c of chats) {
       if (c.last_message_at !== maxTs) continue;
-      const msgRaw = await beeperFetch(`/v1/chats/${encodeURIComponent(c.id)}/messages?limit=${fetchLimit}`);
-      const mlist = unwrapList(msgRaw, 'messages');
+      const mlist = await fetchMessages(c.id, 1); // newest page only: one request
       for (const m of mlist.map((x) => normalizeMessage(x, c))) {
         if (m.timestamp === maxTs) ids.push(String(m.id));
       }
@@ -1131,6 +1130,23 @@ async function withAgentUnread(chat, raw, opts) {
   return chat;
 }
 
+// The one "mark a chat read": every message-holding chat (a merged chat's
+// members, else the chat itself) moves to its OWN newest message. `known` holds
+// sortKeys already in hand, by chat id; a member not in it has its newest page
+// fetched. Best-effort: a failed member fetch leaves that member where it was.
+async function markChatRead(raw, known) {
+  const members = raw.merge?.chatIDs;
+  if (!members?.length) {
+    advancePosition(raw.id, known[raw.id]);
+    return;
+  }
+  await Promise.all(members.map(async (id) => {
+    try {
+      advancePosition(id, known[id] || (await fetchMessages(id, 1))[0]?.sortKey);
+    } catch { /* this member stays put */ }
+  }));
+}
+
 async function callTool(name, args) {
   switch (name) {
     case 'list_accounts': {
@@ -1167,9 +1183,11 @@ async function callTool(name, args) {
       // (more natural for an LLM building a conversation thread).
       const page = list.slice(0, limit);
       const msgs = page.map((m) => normalizeMessage(m, chat)).reverse();
-      // Agent position: read_chat starts at the newest message, so each chat it
-      // returned messages from (several, for a merged chat) moves to its newest.
-      for (const m of page) advancePosition(m.chatID, m.sortKey);
+      // Agent position: read_chat starts at the newest message, so it marks the
+      // whole chat read, even when limit left some of it out.
+      // Nothing returned (no valid sortKey in the page): mark nothing.
+      const newest = page.find((m) => isSortKey(m.sortKey))?.sortKey;
+      if (newest) await markChatRead(chatRaw, { [chatRaw.id]: newest });
       return applyEchoTags(msgs, Date.now());
     }
 
@@ -1253,9 +1271,10 @@ async function callTool(name, args) {
       // (a send moves Beeper's read marker). A failed look-up never blocks the send.
       let wasUnread = false;
       let keepWarning = null;
+      let before = null;
       if (args.keep_unread === true) {
         try {
-          const before = await beeperFetch(`/v1/chats/${encodeURIComponent(args.chat_id)}`);
+          before = await beeperFetch(`/v1/chats/${encodeURIComponent(args.chat_id)}`);
           wasUnread = (before?.unreadCount || 0) > 0 || before?.isMarkedUnread === true;
         } catch (e) {
           keepWarning = `could not read chat state before send: ${e.message}`;
@@ -1279,10 +1298,14 @@ async function callTool(name, args) {
       // marker the same way). Best-effort — never fails the send.
       try {
         let sk = resolved.sortKey;
-        if (!sk) sk = (await beeperFetch(`/v1/chats/${encodeURIComponent(chatID)}`))?.lastReadMessageSortKey;
-        // A merged chat routes to a member chat, and sk is in that member's
-        // sortKey range: advance the returned chat only.
-        advancePosition(chatID, sk);
+        // A merged chat routes to a member chat, so only a send that comes back
+        // under another id needs the addressed chat looked up.
+        const addressed = before || (chatID === args.chat_id ? null
+          : await beeperFetch(`/v1/chats/${encodeURIComponent(args.chat_id)}`).catch(() => null));
+        const merged = addressed?.merge?.chatIDs?.length > 0;
+        // sk is in the routed chat's sortKey range; other members use their own.
+        if (!merged && !sk) sk = (await beeperFetch(`/v1/chats/${encodeURIComponent(chatID)}`))?.lastReadMessageSortKey;
+        await markChatRead(merged ? addressed : { id: chatID }, { [chatID]: sk });
       } catch { /* position stays where it was */ }
       const result = {
         chat_id: chatID,
@@ -1850,12 +1873,13 @@ if (require.main === module) {
     process.stderr.write(`[beeperbox-mcp] webhook config error: ${e.message}\n`);
     process.exit(1);
   }
-  if (process.argv.includes('--stdio')) {
+  const stdio = process.argv.includes('--stdio');
+  if (stdio) {
     startStdioTransport();
   } else {
     startHttpTransport();
   }
-  if (webhookCfg.enabled && process.argv.includes('--stdio')) {
+  if (webhookCfg.enabled && stdio) {
     // A client's stdio process beside the HTTP server would deliver every batch twice.
     process.stderr.write('[beeperbox-mcp] webhook: not started in --stdio mode (runs with the HTTP server only)\n');
   } else if (webhookCfg.enabled) {

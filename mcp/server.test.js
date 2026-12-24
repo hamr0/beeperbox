@@ -753,12 +753,13 @@ test('webhook: a --stdio process does not start the loop (HTTP transport only)',
   });
   let err = '';
   try {
-    // The startup lines are written in one tick; wait for the first, then let the rest arrive.
+    // "not started" is written where "webhook on:" would be (the other branch of
+    // the same if), so once it arrives the decision has been made.
     await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`stdio server never became ready: ${err}`)), 10000);
+      const timer = setTimeout(() => reject(new Error(`stdio server never said "not started": ${err}`)), 10000);
       child.stderr.on('data', (d) => {
         err += d;
-        if (err.includes('stdio transport ready')) { clearTimeout(timer); setTimeout(resolve, 300); }
+        if (err.includes('webhook: not started in --stdio mode')) { clearTimeout(timer); resolve(); }
       });
     });
     assert.doesNotMatch(err, /webhook on:/);
@@ -1497,7 +1498,7 @@ test('send_message keep_unread: pre-send GET failure still sends; kept_unread fa
   assert.match(r.keep_unread_warning, /503/);
 }));
 
-test('send_message to a merged chat: re-flags the addressed chat, advances only the member it was sent through', () => withLedger(async () => {
+test('send_message to a merged chat: re-flags the addressed chat, marks every member read, one look-up', () => withLedger(async () => {
   const calls = [];
   global.fetch = async (url, init = {}) => {
     const u = String(url).replace(/^https?:\/\/[^/]+/, '');
@@ -1506,12 +1507,14 @@ test('send_message to a merged chat: re-flags the addressed chat, advances only 
     const ok = (body) => ({ ok: true, status: 200, text: async () => JSON.stringify(body) });
     if (method === 'POST' && u.endsWith('/messages')) return ok({ chatID: 'member1', pendingMessageID: 'p1' });
     if (method === 'GET' && u.endsWith('/messages/p1')) return ok({ id: 'final1', sortKey: '100' });
-    if (method === 'GET' && u === '/v1/chats/merged1') return ok({ id: 'merged1', unreadCount: 1 });
+    if (method === 'GET' && u === '/v1/chats/merged1') return ok({ id: 'merged1', unreadCount: 1, merge: { chatIDs: ['member1', 'member2'] } });
+    if (method === 'GET' && u === '/v1/chats/member2/messages') return ok({ items: [{ id: 'x', sortKey: '5' }] });
     return ok({});
   };
   const r = await S.callTool('send_message', { chat_id: 'merged1', text: 'hi', keep_unread: true });
   assert.deepEqual(calls.filter((k) => k.endsWith('/unread')), ['POST /v1/chats/merged1/unread']);
-  assert.deepEqual(S.loadPositions(), { member1: '100' });
+  assert.deepEqual(S.loadPositions(), { member1: '100', member2: '5' });
+  assert.equal(calls.filter((k) => k === 'GET /v1/chats/merged1').length, 1);   // the keep_unread look-up is reused
   assert.equal(r.chat_id, 'member1');
   assert.equal(r.kept_unread, true);
 }));
@@ -1546,7 +1549,7 @@ function stubAgent(state) {
     calls.push(`${method} ${u}`);
     const ok = (body) => ({ ok: true, status: 200, text: async () => JSON.stringify(body) });
     if (u.includes('/v1/accounts')) return ok([acct('matrix', 'Beeper')]);
-    if (method === 'POST' && /\/messages$/.test(u)) return ok({ chatID: 'c1', pendingMessageID: 'p1' });
+    if (method === 'POST' && /\/messages$/.test(u)) return ok({ chatID: state.sentChatID || 'c1', pendingMessageID: 'p1' });
     if (method === 'GET' && /\/messages\/p1$/.test(u)) {
       return state.resolveFails ? { ok: false, status: 404, text: async () => 'nf' } : ok({ id: 'final1', sortKey: state.sentSortKey });
     }
@@ -1675,12 +1678,52 @@ test('merged chat: a failed member omits the agent count', () => withLedger(asyn
   assert.ok(!('agent_unread_count' in await S.callTool('get_chat', { chat_id: 'merged1' })));
 }));
 
-test('merged chat: read_chat advances each member to its own newest', () => withLedger(async () => {
+test('merged chat: read_chat marks every member read, even members outside the returned page', () => withLedger(async () => {
   const state = merged();
-  state.msgs.merged1 = [inChat('wa', WA + 2), inChat('li', LI + 3), inChat('wa', WA + 1), inChat('li', LI + 2), { ...msg(7), chatID: undefined }];
+  state.msgs.merged1 = [inChat('wa', WA + 2)];
   stubAgent(state);
-  await S.callTool('read_chat', { chat_id: 'merged1' });
+  assert.equal((await S.callTool('read_chat', { chat_id: 'merged1', limit: 1 })).length, 1);
   assert.deepEqual(readPos(), { wa: String(WA + 2), li: String(LI + 3) });
+  assert.equal((await S.callTool('get_chat', { chat_id: 'merged1' })).agent_unread_count, 0);
+}));
+
+test('merged chat: a failed member fetch never fails read_chat and leaves only that member put', () => withLedger(async () => {
+  const state = merged();
+  state.msgs.merged1 = [inChat('li', LI + 3)];
+  stubAgent(state);
+  const f = global.fetch;
+  global.fetch = async (url, init) => /\/chats\/li\/messages/.test(String(url)) ? { ok: false, status: 500, text: async () => 'x' } : f(url, init);
+  assert.equal((await S.callTool('read_chat', { chat_id: 'merged1' })).length, 1);
+  assert.deepEqual(readPos(), { wa: String(WA + 2) });
+}));
+
+test('merged chat: an empty read_chat page marks nothing and fetches no member', () => withLedger(async () => {
+  const calls = stubAgent(merged());
+  assert.equal((await S.callTool('get_chat', { chat_id: 'merged1' })).agent_unread_count, 5);
+  calls.length = 0;
+  assert.equal((await S.callTool('read_chat', { chat_id: 'merged1' })).length, 0);
+  assert.deepEqual(calls.filter(isList), ['GET /v1/chats/merged1/messages']);
+  assert.deepEqual(readPos(), { wa: String(WA), li: String(LI) });
+  assert.equal((await S.callTool('get_chat', { chat_id: 'merged1' })).agent_unread_count, 5);
+}));
+
+test('merged chat: a send routed through one member clears the parent count', () => withLedger(async () => {
+  const state = { ...merged(), sentChatID: 'wa', sentSortKey: String(WA + 3) };
+  stubAgent(state);
+  await S.callTool('send_message', { chat_id: 'merged1', text: 'hi' });
+  assert.deepEqual(readPos(), { wa: String(WA + 3), li: String(LI + 3) });
+  assert.equal((await S.callTool('get_chat', { chat_id: 'merged1' })).agent_unread_count, 0);
+}));
+
+test('non-merged chat: read_chat and send_message make no extra requests', () => withLedger(async () => {
+  const calls = stubAgent({ chats: [chatRaw()], msgs: { c1: [msg(13), msg(12)] }, sentSortKey: '77' });
+  const made = () => calls.splice(0).filter((k) => !k.includes('/v1/accounts'));
+  await S.callTool('read_chat', { chat_id: 'c1' });
+  assert.deepEqual(made(), ['GET /v1/chats/c1', 'GET /v1/chats/c1/messages']);
+  await S.callTool('send_message', { chat_id: 'c1', text: 'hi' });
+  assert.deepEqual(made(), ['POST /v1/chats/c1/messages', 'GET /v1/chats/c1/messages/p1']);
+  await S.callTool('send_message', { chat_id: 'c1', text: 'hi', keep_unread: true });
+  assert.deepEqual(made(), ['GET /v1/chats/c1', 'POST /v1/chats/c1/messages', 'GET /v1/chats/c1/messages/p1']);
 }));
 
 test('agent unread: page reaching back to the position is not capped even with hasMore', () => withLedger(async () => {
@@ -1864,13 +1907,13 @@ function stubPaged(newer) {
   };
   return { calls, cursor: S.encodeCursor({ ts: T0, ids: ['m0'] }) };
 }
-const pollPaged = async (fn) => {
+const withPagedStub = async (fn) => {
   S._resetAccountCache();
   try { await fn(); } finally { global.fetch = REAL_FETCH; S._resetAccountCache(); }
 };
 
 for (const limit of [50, 10]) {
-  test(`pollMessages paging: 31 messages after the cursor are all delivered once (limit ${limit})`, () => pollPaged(async () => {
+  test(`pollMessages paging: 31 messages after the cursor are all delivered once (limit ${limit})`, () => withPagedStub(async () => {
     let { cursor } = stubPaged(31);
     const got = [];
     for (let i = 0; i < 10; i++) {
@@ -1884,21 +1927,21 @@ for (const limit of [50, 10]) {
   }));
 }
 
-test('pollMessages paging: more than 100 newer messages flags the chat in gaps', () => pollPaged(async () => {
+test('pollMessages paging: more than 100 newer messages flags the chat in gaps', () => withPagedStub(async () => {
   const { cursor } = stubPaged(150);
   const r = await S.pollMessages({ chat_id: 'c1', cursor, limit: 100 });
   assert.deepEqual(r.gaps, ['c1']);
   assert.equal(r.messages.length, 100);
 }));
 
-test('pollMessages paging: a burst within one page costs one /messages request', () => pollPaged(async () => {
+test('pollMessages paging: a burst within one page costs one /messages request', () => withPagedStub(async () => {
   const { calls, cursor } = stubPaged(5);
   const r = await S.pollMessages({ chat_id: 'c1', cursor });
   assert.equal(r.messages.length, 5);
   assert.equal(calls.length, 1);
 }));
 
-test('search_messages: a limit above Beeper\'s maximum of 20 is capped, not forwarded', () => pollPaged(async () => {
+test('search_messages: a limit above Beeper\'s maximum of 20 is capped, not forwarded', () => withPagedStub(async () => {
   const urls = [];
   stubBeeper({ chats: [], msgs: {} });
   const stub = global.fetch;

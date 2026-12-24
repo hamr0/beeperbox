@@ -49,7 +49,7 @@ The raw HTTP API (`http://localhost:23373/v1/*`) exposes ~20 more operations —
 
 Stdio is the canonical MCP transport for clients that spawn the server as a subprocess. Each client gets its own fresh process with the container's env automatically inherited.
 
-Each beeperbox process needs its own config dir: the sent-ledger (echo-guard), agent positions and webhook state are per process, and two processes on one dir lose entries. The `-e XDG_CONFIG_HOME=…` below keeps the stdio process apart from the container's HTTP server (inside the persisted volume); give each further stdio client running at the same time its own name, and if you set `BEEPERBOX_SENT_LEDGER`, override that per process too, since it wins over `XDG_CONFIG_HOME`.
+Each beeperbox process needs its own config dir: the sent-ledger (echo-guard), agent positions and webhook state are per process, and two processes on one dir lose entries. The `-e XDG_CONFIG_HOME=…` below keeps the stdio process apart from the container's HTTP server (inside the persisted volume); give each further stdio client running at the same time its own name, and if you set `BEEPERBOX_SENT_LEDGER`, override that per process too, since it wins over `XDG_CONFIG_HOME`. A process only knows its own sends, so send through the same process that polls or runs the webhook; otherwise the agent's replies arrive as `source:"external"` and the agent can answer itself.
 
 ### Claude Code / Claude Desktop
 
