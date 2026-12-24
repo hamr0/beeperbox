@@ -1715,6 +1715,46 @@ test('merged chat: a send routed through one member clears the parent count', ()
   assert.equal((await S.callTool('get_chat', { chat_id: 'merged1' })).agent_unread_count, 0);
 }));
 
+// The request timeout is read at load, so a short one needs its own copy of the
+// module. Requests whose URL matches `stalled` never answer; like real fetch,
+// they reject only on abort. Call after stubbing global.fetch.
+function shortTimeoutServer(stalled) {
+  const file = require.resolve('./server.js');
+  const cached = require.cache[file];
+  const prev = process.env.BEEPERBOX_RESOLVE_TIMEOUT_MS;
+  process.env.BEEPERBOX_RESOLVE_TIMEOUT_MS = '100';
+  delete require.cache[file];
+  const fresh = require(file);
+  require.cache[file] = cached;
+  if (prev === undefined) delete process.env.BEEPERBOX_RESOLVE_TIMEOUT_MS; else process.env.BEEPERBOX_RESOLVE_TIMEOUT_MS = prev;
+
+  const f = global.fetch;
+  global.fetch = async (url, init) => stalled.test(String(url))
+    ? new Promise((_, reject) => init.signal?.addEventListener('abort', () => reject(new Error('aborted'))))
+    : f(url, init);
+  return fresh;
+}
+
+test('merged chat: a stalled member fetch times out, so send_message still returns', { timeout: 2000 }, () => withLedger(async () => {
+  stubAgent({ ...merged(), sentChatID: 'wa', sentSortKey: String(WA + 3) });
+  const fresh = shortTimeoutServer(/\/chats\/li\/messages/);
+  fresh.advancePosition('li', String(LI));
+  const r = await fresh.callTool('send_message', { chat_id: 'merged1', text: 'hi' });
+  assert.equal(r.status, 'sent');
+  assert.deepEqual(readPos(), { li: String(LI), wa: String(WA + 3) });
+}));
+
+test('merged chat: a stalled addressed-chat look-up times out, so only the routed member moves', { timeout: 2000 }, () => withLedger(async () => {
+  stubAgent({ ...merged(), sentChatID: 'wa', sentSortKey: String(WA + 3) });
+  const fresh = shortTimeoutServer(/\/chats\/merged1$/);
+  fresh.advancePosition('li', String(LI));
+  const r = await fresh.callTool('send_message', { chat_id: 'merged1', text: 'hi' });
+  assert.deepEqual(r, {
+    chat_id: 'wa', message_id: 'final1', pending_message_id: 'p1', resolved: true, client_tag: null, status: 'sent',
+  });
+  assert.deepEqual(readPos(), { li: String(LI), wa: String(WA + 3) });
+}));
+
 test('non-merged chat: read_chat and send_message make no extra requests', () => withLedger(async () => {
   const calls = stubAgent({ chats: [chatRaw()], msgs: { c1: [msg(13), msg(12)] }, sentSortKey: '77' });
   const made = () => calls.splice(0).filter((k) => !k.includes('/v1/accounts'));

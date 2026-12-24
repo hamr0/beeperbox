@@ -79,7 +79,9 @@ function envIntNonNeg(name, def) {
 const RESOLVE_RETRIES = envIntNonNeg('BEEPERBOX_RESOLVE_RETRIES', 4);
 const RESOLVE_DELAY_MS = envIntNonNeg('BEEPERBOX_RESOLVE_DELAY_MS', 250);
 // Per-attempt fetch timeout so a hung Beeper API can't stall a send unbounded:
-// worst-case added send latency is RETRIES × (TIMEOUT + DELAY), not infinite.
+// worst-case added resolve latency is RETRIES × (TIMEOUT + DELAY), not infinite.
+// Also bounds send_message's requests after delivery and markChatRead's
+// merged-member fetches.
 const RESOLVE_TIMEOUT_MS = envIntNonNeg('BEEPERBOX_RESOLVE_TIMEOUT_MS', 3000);
 
 // download_asset ships the bytes base64-encoded inside the JSON-RPC result, so
@@ -1061,12 +1063,13 @@ function advancePosition(chatID, sortKey, { persist = true } = {}) {
 // A chat's messages newest-first, following oldestCursor until `max` are held or
 // Beeper has no more (the route has no limit parameter; pages are ~20-25). With
 // `reached`, stop after a page holding a raw message it returns true for.
-async function fetchMessages(chatID, max, reached) {
+// `fetchOpts` goes to each beeperFetch (e.g. timeoutMs).
+async function fetchMessages(chatID, max, reached, fetchOpts) {
   const base = `/v1/chats/${encodeURIComponent(chatID)}/messages`;
   const items = [];
   let url = base;
   while (items.length < max) {
-    const raw = await beeperFetch(url);
+    const raw = await beeperFetch(url, fetchOpts);
     const page = unwrapList(raw, 'messages');
     items.push(...page);
     if (!page.length || raw.hasMore !== true || !raw.oldestCursor) break;
@@ -1103,14 +1106,20 @@ async function memberUnread(chatID, own, opts) {
   };
 }
 
+// A merged chat's member chat ids, or null for any other chat (or no chat).
+function mergedMembers(raw) {
+  const ids = raw?.merge?.chatIDs;
+  return ids?.length > 0 ? ids : null;
+}
+
 // Agent unread for one RAW chat: messages with !isSender and sortKey > position.
 // A merged chat holds no messages and each network has its own sortKey range, so
 // it is the sum over its member chats, each against its own position.
 // Returns { count, capped } or null on failure.
 async function agentUnreadFor(raw, opts) {
-  const members = raw.merge?.chatIDs;
+  const members = mergedMembers(raw);
   try {
-    if (!members?.length) return await memberUnread(raw.id, raw, opts);
+    if (!members) return await memberUnread(raw.id, raw, opts);
     const parts = await Promise.all(members.map((id) => memberUnread(id, null, opts)));
     return { count: parts.reduce((n, p) => n + p.count, 0), capped: parts.some((p) => p.capped) };
   } catch (e) {
@@ -1135,15 +1144,18 @@ async function withAgentUnread(chat, raw, opts) {
 // sortKeys already in hand, by chat id; a member not in it has its newest page
 // fetched. Best-effort: a failed member fetch leaves that member where it was.
 async function markChatRead(raw, known) {
-  const members = raw.merge?.chatIDs;
-  if (!members?.length) {
+  const members = mergedMembers(raw);
+  if (!members) {
     advancePosition(raw.id, known[raw.id]);
     return;
   }
   await Promise.all(members.map(async (id) => {
     try {
-      advancePosition(id, known[id] || (await fetchMessages(id, 1))[0]?.sortKey);
-    } catch { /* this member stays put */ }
+      advancePosition(id, known[id]
+        || (await fetchMessages(id, 1, undefined, { timeoutMs: RESOLVE_TIMEOUT_MS }))[0]?.sortKey);
+    } catch (e) { // this member stays put
+      positionsLog(`mark read for member ${id} of ${raw.id} failed (${e.message})`);
+    }
   }));
 }
 
@@ -1301,10 +1313,14 @@ async function callTool(name, args) {
         // A merged chat routes to a member chat, so only a send that comes back
         // under another id needs the addressed chat looked up.
         const addressed = before || (chatID === args.chat_id ? null
-          : await beeperFetch(`/v1/chats/${encodeURIComponent(args.chat_id)}`).catch(() => null));
-        const merged = addressed?.merge?.chatIDs?.length > 0;
+          : await beeperFetch(`/v1/chats/${encodeURIComponent(args.chat_id)}`, { timeoutMs: RESOLVE_TIMEOUT_MS })
+            .catch(() => null));
+        const merged = mergedMembers(addressed) !== null;
         // sk is in the routed chat's sortKey range; other members use their own.
-        if (!merged && !sk) sk = (await beeperFetch(`/v1/chats/${encodeURIComponent(chatID)}`))?.lastReadMessageSortKey;
+        if (!merged && !sk) {
+          sk = (await beeperFetch(`/v1/chats/${encodeURIComponent(chatID)}`, { timeoutMs: RESOLVE_TIMEOUT_MS }))
+            ?.lastReadMessageSortKey;
+        }
         await markChatRead(merged ? addressed : { id: chatID }, { [chatID]: sk });
       } catch { /* position stays where it was */ }
       const result = {
@@ -1320,7 +1336,8 @@ async function callTool(name, args) {
         if (wasUnread) {
           // Best-effort, once: the send already happened, so never throw/retry/resend.
           try {
-            await beeperFetch(`/v1/chats/${encodeURIComponent(args.chat_id)}/unread`, { method: 'POST', body: {} });
+            await beeperFetch(`/v1/chats/${encodeURIComponent(args.chat_id)}/unread`,
+              { method: 'POST', body: {}, timeoutMs: RESOLVE_TIMEOUT_MS });
             kept = true;
           } catch (e) {
             keepWarning = `could not re-flag chat unread: ${e.message}`;
