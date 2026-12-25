@@ -12,6 +12,11 @@ const os = require('node:os');
 const path = require('node:path');
 const fs = require('node:fs');
 
+// Every temp file goes in one folder (os.tmpdir() reads TMPDIR), removed when the run ends.
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'beeperbox-test-'));
+process.env.TMPDIR = TMP;
+process.on('exit', () => fs.rmSync(TMP, { recursive: true, force: true }));
+
 // beeperFetch refuses to run without a token (read at module load), and the
 // account-map tests below drive it through a stubbed global.fetch.
 process.env.BEEPER_TOKEN = process.env.BEEPER_TOKEN || 'test-token';
