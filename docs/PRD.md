@@ -3,7 +3,7 @@
 > **This is the grounding document for beeperbox: what it is, what it is *not*, and why.**
 > When a feature, a release, or a "wouldn't it be cool if…" idea is on the table, it gets measured against this doc. Anything that contradicts the "Non-goals" section is rejected by default unless this document is changed first.
 
-- **Status:** shipped and in use. Current release **v0.8.0** (2026-06-16); rolling changes tracked in [`CHANGELOG.md`](../CHANGELOG.md).
+- **Status:** shipped and in use. Releases are tracked in [`CHANGELOG.md`](../CHANGELOG.md).
 - **Distribution:** pre-built multi-arch image on GHCR — `ghcr.io/hamr0/beeperbox` (`linux/amd64` + `linux/arm64`).
 - **License:** [Apache-2.0](../LICENSE). Independent wrapper around Beeper Desktop; **no affiliation** with Beeper / Automattic.
 - **Related deep-dive docs:** [`GUIDE.md`](GUIDE.md) (human operator walkthrough), [`../beeperbox.context.md`](../beeperbox.context.md) (AI-assistant integration guide).
@@ -138,11 +138,11 @@ Both transports also run **standalone in lite mode** — `npx beeperbox` (HTTP) 
 |---|---|---|
 | `list_accounts` | Which networks are connected (`network` slug + `network_label`) | read |
 | `list_inbox` | Top recently active chats; note-to-self filtered out | read |
-| `list_unread` | Like `list_inbox`, only chats with `unread_count > 0` | read |
-| `poll_messages` | Passive cursor-based "what's new since I last looked?" feed (the watch primitive); read-only, restart-resumable, echo-guarded | read |
+| `list_unread` | Like `list_inbox`, only chats with `unread_count > 0` or `marked_unread`; with `agent_name`, also chats unread for that agent | read |
+| `poll_messages` | Passive cursor-based "what's new since I last looked?" feed (the watch primitive); restart-resumable, echo-guarded; marks nothing read in Beeper; read-only unless `agent_name` is passed | read |
 | `get_chat` | One chat by ID (`Chat` schema) | read |
 | `read_chat` | Last N messages from a chat, oldest-first in page, each grounded with `chat_id`/`network` | read |
-| `search_messages` | Full-text across all chats; hits resolve network metadata in one round-trip | read |
+| `search_messages` | Full-text across all chats, at most 20 hits; hits resolve network metadata in one round-trip | read |
 | `send_message` | Send text to a chat, optional `reply_to_message_id` + `client_tag`; returns `pendingMessageID` | write |
 | `note_to_self` | Send to the agent's own note-to-self chat (auto-resolved, Beeper-native matrix), the dedicated command/control channel — excluded from inbox views | write |
 | `react_to_message` | Add an emoji reaction (unicode, shortcode, or custom key) | write |
@@ -152,13 +152,14 @@ Both transports also run **standalone in lite mode** — `npx beeperbox` (HTTP) 
 **Two normalized schemas** the LLM learns once and reuses everywhere:
 
 ```
-Chat:    { id, title, network, network_label, is_group, is_note_to_self, last_message_at, unread_count }
+Chat:    { id, title, network, network_label, is_group, is_note_to_self, last_message_at, unread_count, marked_unread }
+         (+ agent_unread_count, agent_unread_capped on get_chat / list_unread when agent_name is passed)
 Message: { id, chat_id, network, network_label, sender{id,name,is_self}, text, type, attachments[], timestamp, reply_to, source, client_tag }
 ```
 
 Every chat and message carries both `network` (machine slug: `whatsapp`, `telegram`, …) and `network_label` (human: `"WhatsApp"`, …), normalized off `/v1/accounts` with chat-bridge-ID parsing as fallback. The **note-to-self vs inbox split** is a core design invariant: the agent's command channel must never pollute customer conversations, and customer inbox views must never surface the agent's own notes.
 
-**`poll_messages` — the watch primitive.** A passive, cursor-based new-messages-since feed so integrators stop reinventing the seed/poll/dedup loop against the raw API. Read-only (never marks read / archives / mutates); first call seeds "from now", subsequent calls return only messages newer than an opaque cursor the caller persists (restart-resumable, with same-millisecond id dedup). This is *ability, not policy* — beeperbox provides the mechanism; poll interval and "handled" state stay with the caller. It does **not** make beeperbox a streaming system (§3) — it's a better-shaped poll, not a push subscription.
+**`poll_messages` — the watch primitive.** A passive, cursor-based new-messages-since feed so integrators stop reinventing the seed/poll/dedup loop against the raw API. It never marks anything read in Beeper, archives or sends. Without `agent_name` it is read-only: the first call seeds "from now", later calls return only messages newer than an opaque cursor the caller persists (restart-resumable, with same-millisecond id dedup). With `agent_name` it follows and writes that agent's own read pointer (§11.2). This is *ability, not policy* — beeperbox provides the mechanism; poll interval and "handled" state stay with the caller. It does **not** make beeperbox a streaming system (§3) — it's a better-shaped poll, not a push subscription.
 
 **`source` echo-guard.** On one Beeper account, both the owner's own typed messages and the agent's API replies are `sender.is_self === true`, so `is_self` can't stop an agent from answering its own sends. Every `Message` therefore carries `source` (`"api"` if *this* beeperbox sent it via `send_message`/`note_to_self`, else `"external"`) plus an echoed `client_tag`. The send tools record what they send to a ledger persisted in the config volume (`BEEPERBOX_SENT_LEDGER`); read-back tags the match. Match is best-effort and **unverified against a live account** (the standing CI-gate limitation); documented conservatively so a human re-typing identical text is never mis-tagged.
 

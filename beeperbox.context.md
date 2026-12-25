@@ -1,7 +1,7 @@
 # beeperbox — Integration Guide
 
 > For AI assistants and developers wiring beeperbox into an agent project.
-> v0.8.0 | Docker (linux/amd64 + linux/arm64), or `npx beeperbox` lite mode | vanilla Node >= 18 | 0 runtime deps | Apache-2.0
+> v0.12.0 | Docker (linux/amd64 + linux/arm64), or `npx beeperbox` lite mode | vanilla Node >= 18 | 0 runtime deps | Apache-2.0
 >
 > Full human setup walkthrough (noVNC login, token creation, `.env` file, troubleshooting): [docs/GUIDE.md](docs/GUIDE.md)
 
@@ -49,7 +49,7 @@ The raw HTTP API (`http://localhost:23373/v1/*`) exposes ~20 more operations —
 
 Stdio is the canonical MCP transport for clients that spawn the server as a subprocess. Each client gets its own fresh process with the container's env automatically inherited.
 
-Each beeperbox process needs its own config dir: the sent-ledger (echo-guard), agent bookmarks and webhook state are per process, and two processes on one dir lose entries. The `-e XDG_CONFIG_HOME=…` below keeps the stdio process apart from the container's HTTP server (inside the persisted volume); give each further stdio client running at the same time its own name, and if you set `BEEPERBOX_SENT_LEDGER`, override that per process too, since it wins over `XDG_CONFIG_HOME`.
+Each beeperbox process needs its own config dir: the sent-ledger (echo-guard), agent bookmarks and webhook state are per process, and two processes on one dir lose entries. The `-e XDG_CONFIG_HOME=…` below keeps the stdio process apart from the container's HTTP server (inside the persisted volume); give each further stdio client running at the same time its own name, and if you set `BEEPERBOX_SENT_LEDGER`, override that per process too, since it wins over `XDG_CONFIG_HOME`. A process does not see sends made through another one: the HTTP server, and so its webhook, reports a message sent over stdio as `source: "external"`.
 
 ### Claude Code / Claude Desktop
 
@@ -195,7 +195,7 @@ while (true) {
 
 **With `agent_name` (opt-in): the agent's own read pointer.** The loop is the same, but the first poll is not always empty: if another call already used the name, messages since then are delivered. beeperbox asks Beeper what came after that agent's pointer in each of the 100 most recent chats, instead of comparing timestamps. Out-of-order messages are not skipped and there are no `gaps`. The pointer moves only when you pass the returned `cursor` back, so an unconfirmed batch comes again after a crash. The pointer is shared with `read_chat` and `agent_unread_count`: a message you already saw with `read_chat` (same name) does not come again. Messages stamped before the agent's first use are history: `read_chat` returns them, polls never do. Cost: about 100 requests per poll (0.6 to 0.8 s on a desktop, not measured on a Raspberry Pi), so poll less often than without a name. A cursor from a poll without `agent_name` is refused; omit it on the first call. A chat outside those 100 is checked only once a new message brings it back in. It then delivers everything since your pointer there, or since your agent's first use. If the saved read state is lost (`agent-bookmarks.json` deleted, corrupt or not writable), the old cursor is refused with an error: omit it to start from now, and use `read_chat` for what arrived meanwhile. If another call with that name runs first, it starts a new state and the old cursor is accepted: what arrived in between is skipped without an error. Limit: a new message can be missed if Beeper loads one page (20 to 25 messages) or more of old history on top of it before your agent's first look at that chat, or, in a brand-new chat, before you confirm its first messages.
 
-**Restart-resumable.** Without `agent_name`, the cursor is opaque and fully stateless server-side — save it to disk and resume across a process or container restart with no missed or duplicated messages. If you save it after handling, as above, a crash in between repeats that batch. Same-millisecond messages are deduplicated by id, so the classic seed/poll/dedup off-by-ones don't apply.
+**Restart-resumable.** Without `agent_name`, the cursor is opaque and fully stateless server-side — save it to disk and resume across a process or container restart. It compares timestamps, so it has two limits: a message Beeper stamps earlier than one already delivered can be skipped, and paging stops at the first page holding a message older than the cursor, so newer messages behind it can be skipped without a `gaps` entry. The webhook has the same limits. With `agent_name` these two do not apply. If you save it after handling, as above, a crash in between repeats that batch. Same-millisecond messages are deduplicated by id, so the classic seed/poll/dedup off-by-ones don't apply.
 
 **Includes your own messages on purpose.** `sender.is_self` may be `true` — the owner messaging themselves in Note to self is a real inbound signal (often the command channel for an assistant). **To stop an agent from answering its own sends, branch on `source`, not `is_self`** (see the Message schema below): `source: "api"` means *this* beeperbox sent it via `send_message`/`note_to_self` — skip it; `source: "external"` is everything else, the human owner's own messages included.
 
@@ -567,7 +567,7 @@ Both run in the same `mcp/server.js` file. The transport is picked at startup: d
 
 ## Production usage
 
-beeperbox v0.4.x is a POC → early product. Real-world usage notes:
+beeperbox is pre-1.0. Real-world usage notes:
 
 - **Single tenant.** One Beeper account per container. For multi-tenant deployments, run one container per user with separate volumes and ports.
 - **No rate limiting.** Your code is responsible for pacing. Beeper's underlying bridges have their own rate limits (WhatsApp is the strictest — expect 429s under heavy sending).
