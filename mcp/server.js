@@ -749,6 +749,8 @@ function applyEchoTags(messages, now) {
 
 // ─── tool registry ────────────────────────────────────────────────
 
+const AGENT_NAME_DESCRIPTION = 'Optional, opt-in. Omit for Beeper\'s own unread state. Pass a name to use that agent\'s own read pointer, moved only by read_chat with the same name; before its first read_chat of a chat the count is Beeper\'s unread count. One agent reading never changes another\'s.';
+
 const TOOLS = [
   {
     name: 'list_accounts',
@@ -766,7 +768,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         chat_id: { type: 'string', description: 'The chat ID to fetch (the `id` field from any Chat object returned by list_inbox or get_chat).' },
-        agent_name: { type: 'string', description: 'Optional, opt-in. Omit for Beeper\'s own unread state. Pass a name to use that agent\'s own read pointer, moved only by read_chat with the same name; before its first read_chat of a chat the count is Beeper\'s unread count. One agent reading never changes another\'s.' },
+        agent_name: { type: 'string', description: AGENT_NAME_DESCRIPTION },
       },
       required: ['chat_id'],
       additionalProperties: false,
@@ -780,7 +782,7 @@ const TOOLS = [
       properties: {
         chat_id: { type: 'string', description: 'The chat ID to read from (the `id` field from any Chat object).' },
         limit: { type: 'integer', description: 'Max messages to return (default 20)', default: 20, minimum: 1, maximum: 100 },
-        agent_name: { type: 'string', description: 'Optional, opt-in. Omit for Beeper\'s own unread state. Pass a name to use that agent\'s own read pointer, moved only by read_chat with the same name; before its first read_chat of a chat the count is Beeper\'s unread count. One agent reading never changes another\'s.' },
+        agent_name: { type: 'string', description: AGENT_NAME_DESCRIPTION },
       },
       required: ['chat_id'],
       additionalProperties: false,
@@ -868,12 +870,12 @@ const TOOLS = [
   },
   {
     name: 'list_unread',
-    description: 'List chats that have one or more unread messages. Same Chat schema as list_inbox, filtered to only chats where unread_count > 0 or marked_unread is true (manually flagged unread, e.g. via send_message keep_unread). Without agent_name that is Beeper\'s own unread state. Opt-in: with agent_name, each result also carries agent_unread_count (your own read pointer, moved only by read_chat; Beeper\'s unread count before your first read_chat of a chat), and chats with agent_unread_count > 0 are listed too. A chat can be listed with agent_unread_count 0 (the human has not read it in Beeper, but you have), so filter on agent_unread_count > 0 or marked_unread for "needs my attention". Use this as the primary "what needs my attention right now?" tool — agents typically call this first to triage, then read_chat on each result to fetch the actual unread messages.',
+    description: 'List chats that have one or more unread messages. Same Chat schema as list_inbox, filtered to only chats where unread_count > 0 or marked_unread is true (manually flagged unread, e.g. via send_message keep_unread). Without agent_name that is Beeper\'s own unread state. Opt-in: with agent_name, each result also carries agent_unread_count (your own read pointer, moved only by read_chat; Beeper\'s unread count before your first read_chat of a chat), and chats with agent_unread_count > 0 are listed too. A chat can be listed with agent_unread_count 0 (the human has not read it in Beeper, but you have). marked_unread is Beeper\'s flag for the human and stays set until the human opens the chat, even if you have read or answered it; agent_unread_count is your own count. Use this as the primary "what needs my attention right now?" tool — agents typically call this first to triage, then read_chat on each result to fetch the actual unread messages.',
     inputSchema: {
       type: 'object',
       properties: {
         limit: { type: 'integer', description: 'Max chats to return (default 20)', default: 20, minimum: 1, maximum: 100 },
-        agent_name: { type: 'string', description: 'Optional, opt-in. Omit for Beeper\'s own unread state. Pass a name to use that agent\'s own read pointer, moved only by read_chat with the same name; before its first read_chat of a chat the count is Beeper\'s unread count. One agent reading never changes another\'s.' },
+        agent_name: { type: 'string', description: AGENT_NAME_DESCRIPTION },
       },
       additionalProperties: false,
     },
@@ -954,8 +956,8 @@ async function pollMessages(args) {
     const ids = [];
     for (const c of chats) {
       if (c.last_message_at !== maxTs) continue;
-      const msgRaw = await beeperFetch(`/v1/chats/${encodeURIComponent(c.id)}/messages?limit=${fetchLimit}`);
-      const mlist = unwrapList(msgRaw, 'messages');
+      // max 1: just the newest page, in one request.
+      const { items: mlist } = await fetchMessages(c.id, 1);
       for (const m of mlist.map((x) => normalizeMessage(x, c))) {
         if (m.timestamp === maxTs) ids.push(String(m.id));
       }
@@ -1846,12 +1848,13 @@ if (require.main === module) {
     process.stderr.write(`[beeperbox-mcp] webhook config error: ${e.message}\n`);
     process.exit(1);
   }
-  if (process.argv.includes('--stdio')) {
+  const stdio = process.argv.includes('--stdio');
+  if (stdio) {
     startStdioTransport();
   } else {
     startHttpTransport();
   }
-  if (webhookCfg.enabled && process.argv.includes('--stdio')) {
+  if (webhookCfg.enabled && stdio) {
     // A client's stdio process beside the HTTP server would deliver every batch twice.
     process.stderr.write('[beeperbox-mcp] webhook: not started in --stdio mode (runs with the HTTP server only)\n');
   } else if (webhookCfg.enabled) {
@@ -1871,7 +1874,6 @@ module.exports = {
   callTool,
   normalizeChat,
   TOOL_NAMES: TOOLS.map((t) => t.name),
-  TOOLS,
   BIND_ADDR,
   ledgerPath,
   webhookConfig,

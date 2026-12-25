@@ -1921,8 +1921,15 @@ test('bookmark store: the v0.11.0 agent-positions.json is moved aside, not conve
 }));
 
 test('bookmark store: list_unread, get_chat and read_chat take an optional agent_name', async () => {
-  const { TOOLS } = S;
-  for (const t of TOOLS) {
+  const { stdout } = require('node:child_process').spawnSync(process.execPath, [path.join(__dirname, 'server.js'), '--stdio'], {
+    input: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n',
+    env: { ...process.env, BEEPERBOX_PREFLIGHT: '0', BEEPERBOX_WEBHOOK_URL: '' },
+    encoding: 'utf8',
+    timeout: 10000,
+  });
+  const { tools } = JSON.parse(stdout).result;
+  assert.deepEqual(tools.map((t) => t.name), S.TOOL_NAMES);
+  for (const t of tools) {
     const has = !!t.inputSchema.properties.agent_name;
     assert.equal(has, ['list_unread', 'get_chat', 'read_chat'].includes(t.name), t.name);
     if (has) assert.ok(!(t.inputSchema.required || []).includes('agent_name'));
