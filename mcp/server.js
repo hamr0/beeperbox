@@ -669,7 +669,7 @@ function addResolvedId(entry, finalID) {
 // its id differs from the pending one. Returns the final id, or null if it
 // never swapped within the retry budget (caller keeps the pending id + text
 // fallback). Never throws — a degraded echo-guard must never fail a send.
-async function resolveSentId(chatID, pendingMessageID, out) {
+async function resolveSentId(chatID, pendingMessageID) {
   const pend = pendingMessageID ? String(pendingMessageID) : '';
   if (!pend || !chatID || RESOLVE_RETRIES <= 0) return null;
   for (let attempt = 0; attempt < RESOLVE_RETRIES; attempt++) {
@@ -683,7 +683,6 @@ async function resolveSentId(chatID, pendingMessageID, out) {
       // store the WRONG final id, which would mis-tag an unrelated read-back.
       const id = m && m.id != null ? String(m.id) : null;
       if (id && id !== pend) {
-        if (out && isSortKey(m.sortKey)) out.sortKey = m.sortKey; // for the agent position
         return id; // swapped to the real bridge id
       }
     } catch { /* not acked yet, timed out, or transient — retry */ }
@@ -967,7 +966,7 @@ async function pollMessages(args) {
   const gaps = [];
   for (const c of candidates) {
     // Strictly older, so same-millisecond ties at the cursor stay in scope.
-    const mlist = await fetchMessages(c.id, fetchLimit, (m) => m.timestamp && m.timestamp < cur.ts);
+    const { items: mlist } = await fetchMessages(c.id, fetchLimit, { reached: (m) => m.timestamp && m.timestamp < cur.ts });
     let allAfter = mlist.length > 0;
     for (const m of mlist.map((x) => normalizeMessage(x, c))) {
       if (isAfterCursor(m, cur)) fresh.push(m);
@@ -1060,50 +1059,6 @@ function setBookmark(agentName, chatID, { cursor, ids }) {
   }
 }
 
-// ─── agent unread positions ───────────────────────────────────────
-// The agent's own read state, independent of the human's Beeper read marker:
-// ONE position per chat (a Beeper message sortKey), never a counter. Counts are
-// computed on demand from Beeper's messages. Stored beside the sent-ledger as
-// { "<chatID>": "<sortKey>" }. sortKeys are digit strings of varying length, so
-// they are compared numerically (BigInt), never as strings. A position only
-// ever moves forward.
-function positionsPath() {
-  return path.join(path.dirname(ledgerPath()), 'agent-positions.json');
-}
-
-const AGENT_UNREAD_PAGE = 50;
-const isSortKey = (v) => typeof v === 'string' && /^\d+$/.test(v);
-const sortKeyGt = (a, b) => BigInt(a) > BigInt(b);
-
-let positions = null;
-let positionsPersistWarned = false;
-
-function positionsLog(m) { process.stderr.write(`[beeperbox-mcp] agent-positions: ${m}\n`); }
-
-function loadPositions() {
-  if (positions) return positions;
-  positions = {};
-  const file = positionsPath();
-  let raw;
-  try { raw = fs.readFileSync(file, 'utf8'); } catch (e) {
-    if (e.code !== 'ENOENT') {
-      positionsLog(`${file} unreadable (${e.code || e.message}); ${moveAside(file, 'unreadable')}; starting empty`);
-    }
-    return positions;
-  }
-  let j;
-  let reason = null;
-  try { j = JSON.parse(raw); } catch (e) { reason = `not valid JSON (${e.message})`; }
-  if (!reason && (!j || typeof j !== 'object' || Array.isArray(j))) reason = 'not a JSON object';
-  if (!reason && !Object.values(j).every(isSortKey)) reason = 'a position is not a digit-string sortKey';
-  if (reason) {
-    positionsLog(`${file} is corrupt (${reason}); ${moveAside(file, 'corrupt')}; starting empty`);
-    return positions;
-  }
-  positions = j;
-  return positions;
-}
-
 // Write-tmp-then-rename (mode 0600), creating the parent dir. Throws on failure;
 // each caller decides how to degrade.
 function writeJsonAtomic(file, obj) {
@@ -1113,89 +1068,59 @@ function writeJsonAtomic(file, obj) {
   fs.renameSync(tmp, file);
 }
 
-function persistPositions() {
-  try {
-    writeJsonAtomic(positionsPath(), positions);
-  } catch (e) {
-    // Best-effort: a position that fails to persist must never fail a tool call.
-    if (!positionsPersistWarned) {
-      positionsPersistWarned = true;
-      positionsLog(`persist failed (${e.code || e.message}) — positions are in-memory only for this run`);
-    }
-  }
-}
-
-// Move a chat's position forward to `sortKey`; ignores invalid keys and any
-// key not strictly newer than the stored one. Returns true if it moved.
-function advancePosition(chatID, sortKey, { persist = true } = {}) {
-  if (!chatID || !isSortKey(sortKey)) return false;
-  const pos = loadPositions();
-  if (pos[chatID] !== undefined && !sortKeyGt(sortKey, pos[chatID])) return false;
-  pos[chatID] = sortKey;
-  if (persist) persistPositions();
-  return true;
-}
-
-// A chat's messages newest-first, following oldestCursor until `max` are held or
-// Beeper has no more (the route has no limit parameter; pages are ~20-25). With
+// A chat's messages, following Beeper's cursors until `max` are held or Beeper
+// has no more (the route has no limit parameter; pages are ~20-25). Default:
+// from the newest page backwards. With `after`: forwards from that cursor. With
 // `reached`, stop after a page holding a raw message it returns true for.
-async function fetchMessages(chatID, max, reached) {
+// Returns { items, more (Beeper has further pages), first (the first page) }.
+async function fetchMessages(chatID, max, { reached, after } = {}) {
   const base = `/v1/chats/${encodeURIComponent(chatID)}/messages`;
+  const [direction, nextKey] = after ? ['after', 'newestCursor'] : ['before', 'oldestCursor'];
+  const from = (cursor) => `${base}?cursor=${encodeURIComponent(cursor)}&direction=${direction}`;
   const items = [];
-  let url = base;
+  let url = after ? from(after) : base;
+  let first;
+  let more = false;
   while (items.length < max) {
     const raw = await beeperFetch(url);
     const page = unwrapList(raw, 'messages');
+    first = first || { items: page, oldestCursor: raw.oldestCursor };
     items.push(...page);
-    if (!page.length || raw.hasMore !== true || !raw.oldestCursor) break;
-    if (reached && page.some(reached)) break;
-    url = `${base}?cursor=${encodeURIComponent(raw.oldestCursor)}&direction=before`;
+    more = page.length > 0 && raw.hasMore === true && !!raw[nextKey];
+    if (!more || (reached && page.some(reached))) break;
+    url = from(raw[nextKey]);
   }
-  return items;
+  return { items, more, first };
 }
 
-// Agent unread for one RAW chat: messages with !isSender and sortKey > position.
-// No stored position → seed from Beeper's lastReadMessageSortKey (so the agent
-// starts equal to Beeper); if that is missing, fall back to Beeper's unread count
-// for this call and store nothing. Returns { count, capped } or null on failure.
-async function agentUnreadFor(raw, opts) {
-  const pos = loadPositions();
-  let position = pos[raw.id];
-  if (position === undefined) {
-    if (!isSortKey(raw.lastReadMessageSortKey)) return { count: raw.unreadCount || 0, capped: false };
-    advancePosition(raw.id, raw.lastReadMessageSortKey, opts);
-    position = raw.lastReadMessageSortKey;
-  }
-  // The raw chat's `preview` is its newest message: nothing newer than the
-  // position means nothing to count, so skip the fetch.
-  if (isSortKey(raw.preview?.sortKey) && !sortKeyGt(raw.preview.sortKey, position)) {
-    return { count: 0, capped: false };
-  }
+// ─── agent unread count ───────────────────────────────────────────
+// Beyond this many messages after the bookmark the count is a lower bound.
+const AGENT_UNREAD_MAX = 100;
+
+// Agent unread for one RAW chat: messages after the bookmark's cursor that are
+// not already read, not ours and not hidden (reactions). No bookmark → Beeper's
+// own unread count. `previewShortcut`: a latest message already read means 0
+// with no request. Returns { count, capped } or null on failure.
+async function agentUnreadFor(raw, agentName, { previewShortcut } = {}) {
+  const bookmark = getBookmark(agentName, raw.id);
+  if (!bookmark) return { count: raw.unreadCount || 0, capped: false };
+  const read = new Set(bookmark.ids);
+  if (previewShortcut && read.has(String(raw.preview?.id))) return { count: 0, capped: false };
   try {
-    const msgRaw = await beeperFetch(`/v1/chats/${encodeURIComponent(raw.id)}/messages?limit=${AGENT_UNREAD_PAGE}`);
-    const list = unwrapList(msgRaw, 'messages');
-    let count = 0;
-    let allNewer = list.length > 0;
-    for (const m of list) {
-      const newer = isSortKey(m.sortKey) && sortKeyGt(m.sortKey, position);
-      if (newer && !m.isSender) count++;
-      if (!newer) allNewer = false;
-    }
-    // Every fetched message is newer than the position and Beeper has more
-    // (or the page is full): older unread messages may exist beyond the page.
-    const capped = allNewer && (list.length >= AGENT_UNREAD_PAGE || msgRaw.hasMore === true);
-    return { count, capped };
+    const { items, more } = await fetchMessages(raw.id, AGENT_UNREAD_MAX, { after: bookmark.cursor });
+    const count = items.filter((m) => !read.has(String(m.id)) && !m.isSender && !m.isHidden).length;
+    return { count, capped: more };
   } catch (e) {
-    positionsLog(`unread count for ${raw.id} failed (${e.message})`);
+    bookmarksLog(`unread count for ${raw.id} failed (${e.message})`);
     return null;
   }
 }
 
 // Attach agent_unread_count (+ agent_unread_capped only when true) to a
 // normalized chat. Note-to-self is excluded; a failed count omits the field.
-async function withAgentUnread(chat, raw, opts) {
+async function withAgentUnread(chat, raw, agentName, opts) {
   if (chat.is_note_to_self) return chat;
-  const r = await agentUnreadFor(raw, opts);
+  const r = await agentUnreadFor(raw, agentName, opts);
   if (!r) return chat;
   chat.agent_unread_count = r.count;
   if (r.capped) chat.agent_unread_capped = true;
@@ -1222,13 +1147,13 @@ async function callTool(name, args) {
         getAccountMap(),
         beeperFetch(`/v1/chats/${encodeURIComponent(args.chat_id)}`),
       ]);
-      return withAgentUnread(normalizeChat(raw, accounts), raw);
+      return withAgentUnread(normalizeChat(raw, accounts), raw, args.agent_name);
     }
 
     case 'read_chat': {
       if (!args.chat_id) throw rpcError(-32602, 'read_chat requires chat_id');
       const limit = Math.min(Math.max(args.limit || 20, 1), 100);
-      const [accounts, chatRaw, list] = await Promise.all([
+      const [accounts, chatRaw, { items: list }] = await Promise.all([
         getAccountMap(),
         beeperFetch(`/v1/chats/${encodeURIComponent(args.chat_id)}`),
         fetchMessages(args.chat_id, limit),
@@ -1238,13 +1163,6 @@ async function callTool(name, args) {
       // (more natural for an LLM building a conversation thread).
       const page = list.slice(0, limit);
       const msgs = page.map((m) => normalizeMessage(m, chat)).reverse();
-      // Agent position: read_chat always fetches the newest page, so reading it
-      // moves the agent's position to the newest message returned.
-      let newest = null;
-      for (const m of page) {
-        if (isSortKey(m.sortKey) && (newest === null || sortKeyGt(m.sortKey, newest))) newest = m.sortKey;
-      }
-      if (newest !== null) advancePosition(args.chat_id, newest);
       return applyEchoTags(msgs, Date.now());
     }
 
@@ -1347,16 +1265,8 @@ async function callTool(name, args) {
       const entry = recordSent({ chat_id: chatID, sent_id: pendingID, text: args.text, client_tag: args.client_tag });
       // Resolve the pending id to the final bridge id so the guard matches the
       // read-back by exact id, not fragile text. Best-effort — null on timeout.
-      const resolved = {};
-      const finalID = await resolveSentId(chatID, pendingID, resolved);
+      const finalID = await resolveSentId(chatID, pendingID);
       if (finalID) addResolvedId(entry, finalID);
-      // Agent position: a send moves it to the sent message (Beeper moves its own
-      // marker the same way). Best-effort — never fails the send.
-      try {
-        let sk = resolved.sortKey;
-        if (!sk) sk = (await beeperFetch(`/v1/chats/${encodeURIComponent(chatID)}`))?.lastReadMessageSortKey;
-        advancePosition(chatID, sk);
-      } catch { /* position stays where it was */ }
       const result = {
         chat_id: chatID,
         message_id: finalID || pendingID,
@@ -1403,17 +1313,14 @@ async function callTool(name, args) {
       ]);
       const list = unwrapList(raw, 'chats');
       // Agent counts only for the chats in this page (bounded), sequentially.
-      // Seeding writes are deferred and flushed once at the end.
       const out = [];
-      const before = JSON.stringify(loadPositions());
       for (const rawChat of list) {
         const c = normalizeChat(rawChat, accounts);
         if (c.is_note_to_self) continue;
-        await withAgentUnread(c, rawChat, { persist: false });
+        await withAgentUnread(c, rawChat, args.agent_name, { previewShortcut: true });
         if (c.unread_count > 0 || c.marked_unread || c.agent_unread_count > 0) out.push(c);
         if (out.length >= limit) break;
       }
-      if (JSON.stringify(positions) !== before) persistPositions();
       return out;
     }
 
@@ -1974,13 +1881,10 @@ module.exports = {
   addResolvedId,
   loadLedger,
   // test hook: drop the in-memory ledger so a test can re-load from a fresh path
-  _resetLedger: () => { ledger = null; ledgerPersistWarned = false; positions = null; positionsPersistWarned = false; bookmarks = null; bookmarksPersistWarned = false; },
+  _resetLedger: () => { ledger = null; ledgerPersistWarned = false; bookmarks = null; bookmarksPersistWarned = false; },
   bookmarksPath,
   getBookmark,
   setBookmark,
-  positionsPath,
-  loadPositions,
-  advancePosition,
   // account-map cache surface (resilience): the map + its TTL/empty-cache rules.
   getAccountMap,
   _resetAccountCache: () => { accountCache = null; },

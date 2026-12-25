@@ -284,13 +284,15 @@ Nothing is committed; beeperbox is feature-driven by real usage. Delivered from 
 bookmark(agent_name, chat) = { cursor: Beeper-issued cursor, ids: message ids already read at/after it }
 unread     = GET /messages?cursor=<bookmark.cursor>&direction=after (paged)
              → messages whose id is not in bookmark.ids, not sent by us, not hidden (reactions)
-read_chat  = bookmark ← { cursor: oldestCursor of what it returned, ids: the ids it returned }
+read_chat  = bookmark ← { cursor: oldestCursor of the newest page, ids: every id on that page }
+             (marks the chat read up to its newest message, as v0.11.0 did, whatever the limit)
 send       = bookmark unchanged (our own messages never count)
 no bookmark yet = Beeper's own unreadCount for that chat
 ```
 - **Per agent.** Optional `agent_name` argument on `list_unread`, `get_chat` and `read_chat` (default `"default"`). Each agent's bookmarks are its own; nothing moves another agent's.
 - **Ties.** WhatsApp keys are the server timestamp in seconds, so messages in the same second share a key and `after` is strictly greater-than. Bookmarking one cursor behind, plus the ids already read, keeps a same-second message from being skipped.
 - **Cursor safety.** Beeper answers a garbage cursor or another chat's cursor with HTTP 200 and empty or unrelated history. Bookmarks are stored under their chat, and only cursors Beeper issued for that chat are used. An empty `after` page has `newestCursor: null`; the bookmark is kept.
+- **Bounded count.** The `after` paging stops at 100 items; more sets `agent_unread_capped: true` (same meaning as v0.11.0: the count is a lower bound).
 - **Cheap path.** In `list_unread`, a chat whose latest-message preview id is already in the bookmark's ids counts 0 with no request.
 - **Merged chats** use the merged chat's own cursor; Beeper does the mixing.
 - **Storage.** The bookmarks file replaces `agent-positions.json`; the v0.11.0 file is moved aside, not converted.
