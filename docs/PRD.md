@@ -302,9 +302,37 @@ no bookmark yet = Beeper's unreadCount (no request, never capped, nothing stored
 
 **Not proven.** Merged chats (none on this account: Michael tests after release). A late message from another person's offline phone (same server-stamp mechanism, not observed). Cursor age beyond ~13 min across days. Discord beyond one page.
 
-**Out of scope.** Reset or roll back a bookmark; any new tool; moving `poll_messages` / the webhook off their timestamp cursor (known bug: a reply stamped earlier than the cursor can be skipped, proven with a stub; next release, same per-chat cursor approach); hiding member chats from `list_inbox`; Telegram's 8 vs 20.
+**Out of scope.** Reset or roll back a bookmark; any new tool; hiding member chats from `list_inbox`; Telegram's 8 vs 20.
 
 **Modules.** 1 bookmark store + `agent_name` · 2 `get_chat` / `list_unread` count via the cursor (old sortKey position code deleted) · 3 `read_chat` sets the bookmark, `send_message` stops moving it · 4 docs, CHANGELOG, release v0.12.0 (MINOR: new optional argument and changed runtime behaviour: a send no longer moves the agent's pointer, and agent read state is opt-in).
+
+### 11.2 Planned: `poll_messages` and the webhook on the same agent pointer (v0.12.0, POC first)
+
+**Problem.** `poll_messages` keeps its own marker, one timestamp for every chat (`{ts, ids}`), and decides what is new by comparing times. Beeper's order inside a chat is not timestamp order (live: 25 inversions across 10 of 100 chats), so two bugs follow, both proven with a stub: a message stamped earlier than the marker is never delivered, and paging stops at the first out-of-order older message, which strands newer ones without a `gaps` entry. The webhook runs the same code. §11.1 already solved "what is new for this agent in this chat" with Beeper's own cursor; `poll_messages` asks the same question.
+
+**Design: one pointer per agent per chat, used by everything.** No second store, no timestamp comparison.
+
+| Call | Use of the agent's pointer |
+|---|---|
+| `list_unread` / `get_chat` | count what is after it |
+| `read_chat` | return one chat's recent history, move it |
+| `poll_messages` | return what is after it, across chats, then move it |
+| webhook | `poll_messages` pushed to a URL, as an agent of its own |
+
+- **`read_chat` and `poll_messages` stay two tools.** `read_chat` returns a conversation including messages already read (context for a reply); `poll_messages` returns only what is new, anywhere. They share the fetch and the pointer code.
+- **Delivery is confirmed, not assumed.** Handing messages over does not move the pointer: an agent that crashes before handling them must get them again. It moves when the agent comes back for the next batch, and for the webhook on a 2xx. Both work this way today.
+- **Never marks anything read in Beeper**, and never moves another agent's pointer.
+
+**Go / no-go: the POC must answer these, read-only on the live account.**
+1. **Which chats changed?** Asking all of them on every poll is too slow, and `lastActivity` was behind in 10 of 300 chats. Needed: a signal in the chat list that never misses a new message, checked against an independent source.
+2. **Where does an agent start in a chat it has no pointer for?** No replay of old messages, and the first new one is not missed, including in a chat that did not exist or was not in the list when the agent started.
+3. **Do existing callers keep working?** multis passes a saved `{ts, ids}` cursor and no `agent_name`; `webhook-state.json` holds the same cursor and maybe a pending batch. After the upgrade neither may lose or repeat a message.
+
+A no on 1 or 2 stops this design; it is not worked around. If it stops, v0.12.0 ships with both bugs listed as known issues.
+
+**Out of scope.** Beeper's WebSocket (`/v1/ws`) as the source of messages: its docs say delivery is at-most-once with no replay after a disconnect. The POC may use it to check answers. Also out: a new tool, marking anything read in Beeper, resetting a pointer to a date.
+
+**Modules (after a go).** 1 `poll_messages` on the pointer · 2 existing cursors carried over · 3 webhook on the pointer · 4 delete the timestamp cursor code, docs, CHANGELOG.
 
 Candidates discussed, not built:
 
