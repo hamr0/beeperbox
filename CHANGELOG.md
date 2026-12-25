@@ -12,6 +12,37 @@ beeperbox follows [Semantic Versioning 2.0.0](https://semver.org/) with one conc
 
 Published tags on GHCR: `:X.Y.Z` (exact, immutable), `:X.Y` (rolling within a minor), `:X` (rolling within a major — always `:0` today), `:latest` (newest release tag, rebuilt weekly on the newest Beeper that passed the gates, never below the `beeper-version.txt` floor), `:previous` (the prior `:latest`, moved only when the code or Beeper changes), `:next` (master with the newest stable Beeper Desktop that passed the gates, updated weekly; a passing `:next` promotes its Beeper to `:latest` automatically), `:next-beeper-X.Y.Z` (a specific Beeper build of `:next`), `:edge` (every push to `master`, may break).
 
+## [0.12.0] — 2026-12-25 `[MINOR]`
+
+Follow-up to #48: `keep_unread` now works on merged chats, and the agent's own unread count is opt-in. Also fixes messages silently lost by `poll_messages` and `read_chat`. **Contains breaking changes for v0.11.0 users of `agent_unread_count`, see below.** Still 12 tools.
+
+### Breaking
+
+- **`agent_unread_count` / `agent_unread_capped` are returned only when the call passes `agent_name`.** v0.11.0 returned them on every `get_chat` and `list_unread`. Add `agent_name` (any name you choose) to `list_unread`, `get_chat` and `read_chat` to get them. Without it you get Beeper's own `unread_count` and `marked_unread`, nothing is stored and no extra requests are made; `list_unread` then lists only chats with `unread_count > 0` or `marked_unread`.
+- **Only `read_chat` with `agent_name` moves that agent's read pointer.** `send_message` no longer does, so messages the agent has not read stay counted after it replies. An agent that only sends never clears its count.
+- **`agent-positions.json` is no longer used.** It is moved aside, not converted, the first time a call passes `agent_name`. Read pointers now live in `agent-bookmarks.json` beside `sent-ledger.json`.
+
+### Added
+
+- **`agent_name` on `list_unread`, `get_chat` and `read_chat`.** Each name has its own read pointer per chat, independent of other agents and of the human. Before an agent's first `read_chat` of a chat, its count is Beeper's `unread_count` (which the human reading, or a send, clears). To triage, filter on `agent_unread_count > 0` or `marked_unread`.
+
+### Fixed
+
+- **`keep_unread` on a merged chat flagged the wrong chat (#48).** Beeper delivers through one of the merged chats and returns that one's id; beeperbox flagged it, so the chat the human sees stayed read. It now flags the chat you addressed. Tested against a stub only, not yet on a real merged chat.
+- **The echo-guard recognises the agent's own message on a merged chat under either id,** so it is tagged `source: "api"` whichever id Beeper reports. Stub-tested only, like the fix above.
+- **Already-read merged chats no longer show agent unread messages (#48).** The count started from Beeper's read marker, which lags on merged chats. That starting guess is gone.
+- **`agent_unread_capped` no longer appears after about 20 messages (#48).** Counting follows Beeper's pages up to 100 messages; reactions are not counted.
+- **`poll_messages` and the webhook no longer lose messages in a busy chat.** Beeper returns about 20 messages per page, so more than 20 new ones in one chat between polls silently lost the oldest. Up to 100 per chat are now fetched; beyond that the chat is reported in `gaps`.
+- **`read_chat` honours `limit` up to 100.** It returned at most one Beeper page (about 20 to 25).
+- **`search_messages` with `limit` over 20 no longer fails.** Beeper rejects it with HTTP 400, so the maximum is now 20.
+- **The webhook runs only with the HTTP server.** A `--stdio` process started beside it also delivered every batch. It now logs that the webhook was not started.
+- **Two beeperbox processes on one config directory no longer collide on the temporary file.** Run one process per config directory: they still overwrite each other's saved state. The documented container stdio command now uses its own directory.
+
+### Known issues
+
+- `poll_messages` and the webhook can skip a message that Beeper timestamps earlier than one already delivered. Not new in this version; a fix is planned for the next release.
+- With `agent_name`, `list_unread` can briefly report `agent_unread_count` 0 when Beeper's chat preview lags behind the newest message. `get_chat` is not affected.
+
 ## [0.11.0] — 2026-12-02 `[MINOR]`
 
 Unread handling for agents (#48): `send_message` can leave a chat unread, and chats carry the agent's own unread count, independent of the human's Beeper read state. MINOR per the versioning policy: new optional argument and new optional schema fields. Still 12 tools; there is no `mark_read` or `mark_unread`.
