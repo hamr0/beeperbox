@@ -1100,9 +1100,10 @@ const AGENT_UNREAD_MAX = 100;
 // Agent unread for one RAW chat: messages after the bookmark's cursor that are
 // not already read, not ours and not hidden (reactions). No bookmark yet: the
 // first count seeds one at Beeper's read marker (no marker: 0, nothing stored),
-// so the human reading afterwards changes nothing. `previewShortcut`: a latest
-// message already read means 0 with no request. Returns { count, capped } or
-// null on failure.
+// so the human reading afterwards changes nothing. No request (count 0) when the
+// bookmark sits at Beeper's read marker and Beeper counts nothing unread, or,
+// with `previewShortcut`, when the latest message is already read. Returns
+// { count, capped } or null on failure.
 async function agentUnreadFor(raw, agentName, { previewShortcut } = {}) {
   let bookmark = getBookmark(agentName, raw.id);
   if (!bookmark) {
@@ -1111,6 +1112,7 @@ async function agentUnreadFor(raw, agentName, { previewShortcut } = {}) {
     setBookmark(agentName, raw.id, bookmark);
   }
   const read = new Set(bookmark.ids);
+  if (bookmark.cursor === String(raw.lastReadMessageSortKey) && raw.unreadCount === 0) return { count: 0, capped: false };
   if (previewShortcut && read.has(String(raw.preview?.id))) return { count: 0, capped: false };
   try {
     const { items, more } = await fetchMessages(raw.id, AGENT_UNREAD_MAX, { after: bookmark.cursor });

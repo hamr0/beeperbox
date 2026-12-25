@@ -295,7 +295,7 @@ no bookmark yet = seeded at the first count: { cursor: the chat's lastReadMessag
 - **Cursor safety.** Beeper answers a garbage cursor or another chat's cursor with HTTP 200 and empty or unrelated history. Bookmarks are stored under their chat, and only cursors Beeper issued for that chat are used. An empty `after` page has `newestCursor: null`; the bookmark is kept.
 - **Bounded count.** The `after` paging stops at 100 items; more sets `agent_unread_capped: true` (same meaning as v0.11.0: the count is a lower bound).
 - **First count.** It starts at Beeper's read marker; after that the human reading doesn't change it, and reactions don't count. A message the human read before the agent's first count of that chat is not counted. POC-proven live: 12/12 unread WhatsApp chats, 10/10 read chats on 5 networks, and past one page on WhatsApp, Telegram and LinkedIn.
-- **Cheap path.** In `list_unread`, a chat whose latest-message preview id is already in the bookmark's ids counts 0 with no request.
+- **Cheap path.** In `list_unread`, a chat whose latest-message preview id is already in the bookmark's ids counts 0 with no request. In every count (`list_unread` and `get_chat`), a chat also counts 0 with no request when the bookmark's cursor equals the chat's `lastReadMessageSortKey` and its `unreadCount` is 0 (POC, live read-only: 0 false skips on 598 chats). Known limit: once Beeper's read marker has moved past the agent's bookmark (the human read the chat, or sent from the phone), each count of that chat costs a request until the agent `read_chat`s it.
 - **Merged chats** use the merged chat's own cursor; Beeper does the mixing.
 - **Storage.** The bookmarks file replaces `agent-positions.json`; the v0.11.0 file is moved aside, not converted.
 
