@@ -1098,7 +1098,8 @@ function writeJsonAtomic(file, obj) {
 // has no more (the route has no limit parameter; pages are ~20-25). Default:
 // from the newest page backwards. With `after`: forwards from that cursor. With
 // `reached`, stop after a page (of raw messages) it returns true for.
-// Returns { items, more (Beeper has further pages), first (the first page) }.
+// Returns { items, more (Beeper has further pages), first (the first page),
+// oldestCursor (of the last page fetched) }.
 async function fetchMessages(chatID, max, { reached, after } = {}) {
   const base = `/v1/chats/${encodeURIComponent(chatID)}/messages`;
   const [direction, nextKey] = after ? ['after', 'newestCursor'] : ['before', 'oldestCursor'];
@@ -1106,17 +1107,19 @@ async function fetchMessages(chatID, max, { reached, after } = {}) {
   const items = [];
   let url = after ? from(after) : base;
   let first;
+  let oldestCursor;
   let more = false;
   while (items.length < max) {
     const raw = await beeperFetch(url);
     const page = unwrapList(raw, 'messages');
     first = first || { items: page, oldestCursor: raw.oldestCursor, newestCursor: raw.newestCursor };
     items.push(...page);
+    oldestCursor = raw.oldestCursor;
     more = page.length > 0 && raw.hasMore === true && !!raw[nextKey];
     if (!more || (reached && reached(page))) break;
     url = from(raw[nextKey]);
   }
-  return { items, more, first };
+  return { items, more, first, oldestCursor };
 }
 
 // ─── what is new for an agent ─────────────────────────────────────
@@ -1126,7 +1129,7 @@ const AGENT_UNREAD_MAX = 100;
 
 // The one answer to "what is new for this agent in this chat", for the count and
 // for poll_messages: after the pointer, not already read, and stamped at or after
-// the agent's `since`. Returns { items (raw), more, from (the pointer's cursor) }.
+// the agent's `since`. Returns { items (raw), more }.
 // Pages holding nothing new are stepped over and the pointer saved past them; it
 // stays one page behind, so a same-second arrival is still after the cursor.
 async function agentNewMessages(chatID, agentName) {
@@ -1151,16 +1154,19 @@ async function agentNewMessages(chatID, agentName) {
     }
     if (cursor !== stored.cursor) next = { cursor, ids: items.map((m) => String(m.id)).filter((id) => read.has(id)) };
   } else {
-    // No cursor yet: newest backwards until a whole page is older than `since`.
+    // First look: newest backwards until a whole page is older than `since`. The far
+    // end of that walk is the pointer, unless something new sits right at it (a chat
+    // with no older history): what is at the cursor is not after it.
     const r = await fetchMessages(chatID, Infinity, { reached: (page) => page.every(old) });
     items = r.items;
-    if (!items.some(isNew) && r.first.oldestCursor) {
-      next = { cursor: String(r.first.oldestCursor), ids: r.first.items.map((m) => String(m.id)) };
+    const end = items.at(-1)?.timestamp;
+    if (r.oldestCursor && !items.some((m) => isNew(m) && m.timestamp <= end)) {
+      next = { cursor: String(r.oldestCursor), ids: items.filter((m) => !isNew(m)).map((m) => String(m.id)) };
     }
   }
   // Not if read_chat or a confirmation moved the pointer while we were fetching.
   if (next && getBookmark(agentName, chatID) === stored) setBookmark(agentName, chatID, next);
-  return { items: items.filter(isNew), more, from: cursor };
+  return { items: items.filter(isNew), more };
 }
 
 // Agent unread for one RAW chat: what is new, minus our own and hidden
@@ -1183,9 +1189,8 @@ async function agentUnreadFor(raw, agentName, { previewShortcut } = {}) {
 
 // ─── agent poll ───────────────────────────────────────────────────
 // poll_messages with agent_name. Its cursor is the confirmation: for each chat in
-// the batch, [chat_id, the pointer's cursor at delivery, delivered ids]. Passing
-// it back marks those ids read, unless the pointer's cursor has moved since.
-// Ids are only ever added, so an old cursor cannot rewind anything.
+// the batch, [chat_id, delivered ids]. Passing it back marks those ids read. Ids
+// are only ever added, so an old cursor cannot rewind anything.
 const AGENT_POLL_PARALLEL = 4;
 
 function encodeAgentCursor(agent, moves) {
@@ -1200,10 +1205,10 @@ function decodeAgentCursor(cursor, agent) {
   if (isPlainObject(c) && typeof c.ts === 'string') {
     throw bad('this cursor is from a poll without agent_name — omit it on the first poll with agent_name');
   }
-  const isMove = (m) => Array.isArray(m) && typeof m[0] === 'string' && typeof m[1] === 'string'
-    && Array.isArray(m[2]) && m[2].every((id) => typeof id === 'string');
+  const isMove = (m) => Array.isArray(m) && typeof m[0] === 'string'
+    && Array.isArray(m[1]) && m[1].every((id) => typeof id === 'string');
   if (!isPlainObject(c) || typeof c.agent !== 'string' || !Array.isArray(c.moves) || c.moves.length > 100
-    || !c.moves.every(isMove) || c.moves.reduce((n, m) => n + m[2].length, 0) > CURSOR_IDS_MAX) {
+    || !c.moves.every(isMove) || c.moves.reduce((n, m) => n + m[1].length, 0) > CURSOR_IDS_MAX) {
     throw bad('malformed cursor — pass back the exact cursor string from the previous response, or omit it');
   }
   if (c.agent !== agent) throw bad('this cursor belongs to another agent_name');
@@ -1215,15 +1220,19 @@ async function pollAgentMessages(args) {
   const agent = agentKey(name);
   const page = Math.min(Math.max(args.limit || 50, 1), 100);
   const moves = decodeAgentCursor(args.cursor, agent);
+  // Starting over here would skip whatever arrived since that cursor, unnoticed.
+  if (args.cursor && !loadBookmarks()[agent]) {
+    throw rpcError(-32602, 'poll_messages: no saved read state for this agent_name (agent-bookmarks.json lost or not writable); omit the cursor to start from now, and use read_chat for what arrived meanwhile');
+  }
   const seeding = Object.keys(agentRecord(name).chats).length === 0;
-  for (const [chatID, from, ids] of moves) {
+  for (const [chatID, ids] of moves) {
     const b = getBookmark(name, chatID);
-    if ((b?.cursor || '') === from) setBookmark(name, chatID, { cursor: from, ids: [...new Set([...(b?.ids || []), ...ids])] });
+    setBookmark(name, chatID, { cursor: b?.cursor || '', ids: [...new Set([...(b?.ids || []), ...ids])] });
   }
 
   const queue = await pollChats(args);
   const fresh = [];
-  const from = new Map();
+  const listedAs = new Map(); // message → the listed chat's id
   let more = false;
   const worker = async () => {
     for (let c = queue.shift(); c; c = queue.shift()) {
@@ -1232,7 +1241,7 @@ async function pollAgentMessages(args) {
         // Keyed by the listed chat: a merged chat's messages carry a child's id.
         for (const m of r.items) {
           const msg = normalizeMessage(m, c);
-          from.set(msg, [c.id, r.from]);
+          listedAs.set(msg, c.id);
           fresh.push(msg);
         }
         more = more || r.more;
@@ -1247,12 +1256,12 @@ async function pollAgentMessages(args) {
   const { delivered, hasMore } = selectDelivery(fresh, null, page);
   const next = new Map();
   for (const m of delivered) {
-    const [chatID, at] = from.get(m);
-    if (!next.has(chatID)) next.set(chatID, [chatID, at, []]);
-    next.get(chatID)[2].push(m.id);
+    const chatID = listedAs.get(m);
+    if (!next.has(chatID)) next.set(chatID, []);
+    next.get(chatID).push(m.id);
   }
   const out = {
-    cursor: encodeAgentCursor(agent, [...next.values()]),
+    cursor: encodeAgentCursor(agent, [...next]),
     messages: applyEchoTags(delivered, Date.now()),
     has_more: hasMore || more,
   };

@@ -2239,9 +2239,9 @@ agentTest('agent poll: an old timestamp cursor, a crafted or an oversized one is
   const enc = (o) => Buffer.from(JSON.stringify(o)).toString('base64');
   await assert.rejects(poll(S.encodeCursor({ ts: T0, ids: [] })), /omit/);
   await assert.rejects(poll('garbage'), /malformed/);
-  await assert.rejects(poll(enc({ agent: 'a', moves: [['c1', 1, []]] })), /malformed/);
-  await assert.rejects(poll(enc({ agent: 'a', moves: Array(101).fill(['c1', 'x', []]) })), /malformed/);
-  await assert.rejects(poll(enc({ agent: 'a', moves: [['c1', 'x', Array(5000).fill('i')]] })), /malformed/);
+  await assert.rejects(poll(enc({ agent: 'a', moves: [['c1', 1]] })), /malformed/);
+  await assert.rejects(poll(enc({ agent: 'a', moves: Array(101).fill(['c1', []]) })), /malformed/);
+  await assert.rejects(poll(enc({ agent: 'a', moves: [['c1', Array(5000).fill('i')]] })), /malformed/);
 });
 
 agentTest('agent poll: a new chat delivers everything stamped since the agent started, however many', async () => {
@@ -2252,6 +2252,58 @@ agentTest('agent poll: a new chat delivers everything stamped since the agent st
   history(b, 'n2', 30);
   for (let i = 0; i < 130; i++) want.push(b.add('n2', later(2 + i)));
   assert.deepEqual(sorted((await drain(cursor)).got), sorted(want));
+});
+
+agentTest('agent poll: a busy new chat gets a cursor at first look, so later polls do not read it all again', async () => {
+  for (const older of [0, 30]) { // a brand-new chat, and one with history
+    S._resetLedger();
+    fs.rmSync(S.bookmarksPath(), { force: true });
+    const b = logBeeper();
+    history(b, 'c1');
+    let { cursor } = await poll();
+    history(b, 'n1', older);
+    const want = [];
+    const got = [];
+    for (let i = 0; i < 100; i++) { // never quiet: one new message before every poll
+      want.push(b.add('n1', later(i + 1)));
+      b.calls.length = 0;
+      const r = await poll(cursor);
+      cursor = r.cursor;
+      got.push(...idsOf(r));
+    }
+    assert.deepEqual(got, want);
+    const requests = b.calls.filter((c) => c.startsWith('/v1/chats/n1/messages')).length;
+    assert.ok(requests <= 2, `older ${older}: ${requests} requests on poll 100`);
+    assert.ok(S.getBookmark('a', 'n1').ids.length <= 40, `older ${older}: ${S.getBookmark('a', 'n1').ids.length} ids`);
+    // History loaded on top of a new message no longer hides it.
+    const m = b.add('n1', later(200));
+    for (let i = 0; i < 40; i++) b.add('n1', SINCE - 3600000 + i);
+    assert.deepEqual((await drain(cursor)).got, [m]);
+  }
+});
+
+agentTest('agent count in a new chat stops at 100 and says so', async () => {
+  const b = logBeeper();
+  history(b, 'c1');
+  const { cursor } = await poll();
+  for (let i = 0; i < 300; i++) b.add('n1', later(i + 1));
+  await poll((await poll(cursor, { limit: 1 })).cursor, { limit: 1 });
+  const c = await S.callTool('get_chat', { chat_id: 'n1', agent_name: 'a' });
+  assert.equal(c.agent_unread_capped, true);
+  assert.ok(c.agent_unread_count < 130, `got ${c.agent_unread_count}`);
+});
+
+agentTest('agent poll: a cursor whose saved read state is gone is refused, not silently restarted', async () => {
+  const b = logBeeper();
+  history(b, 'c1');
+  const { cursor } = await poll();
+  b.add('c1', later(1)); // arrives while the server is down
+  fs.rmSync(S.bookmarksPath());
+  S._resetLedger();
+  S._setNow(() => later(10));
+  await assert.rejects(poll(cursor), /no saved read state/);
+  await assert.rejects(poll(cursor), /no saved read state/, 'the refusal itself does not start a new state');
+  assert.equal((await poll()).seeded, true);
 });
 
 agentTest('agent poll: chat_id restricts the poll to that chat', async () => {
@@ -2306,7 +2358,7 @@ agentTest('without agent_name poll_messages writes no agent state and uses the t
   assert.equal(fs.existsSync(S.bookmarksPath()), false);
 });
 
-// Known gap: with no cursor yet a chat is read newest-first and the walk stops at
+// Known gap: at the first look a chat is read newest-first and the walk stops at
 // a page that is all history, so messages under late-loaded history are missed.
 test('agent poll: new messages under late-loaded history in a chat with no cursor yet', { todo: 'open: no sound stop rule' }, () => withLedger(async () => {
   S._resetAccountCache();
@@ -2332,13 +2384,17 @@ for (const crashes of [false, true]) {
       const b = logBeeper({ pageSize: 2 + rnd(6) });
       const chatIds = ['c1', 'c2', 'c3'];
       for (const c of chatIds) history(b, c, 2 + rnd(8));
+      const withHistory = new Set(chatIds);
+      const looked = new Set(); // had older history when a poll ran: late history is safe from then on
       let cursor = (await poll()).cursor;
+      for (const c of withHistory) looked.add(c);
       const want = new Set();
       const shown = new Set();
       const got = [];
       const limit = 1 + rnd(30);
       const step = async (confirm) => {
         const r = await poll(cursor, { limit });
+        for (const c of withHistory) looked.add(c);
         got.push(...idsOf(r));
         if (confirm) cursor = r.cursor;
         return r;
@@ -2346,10 +2402,16 @@ for (const crashes of [false, true]) {
       for (let i = 0; i < 60; i++) {
         const op = rnd(10);
         if (op < 4) {
-          if (rnd(12) === 0) chatIds.push(`n${i}`);
+          if (rnd(12) === 0) { // a chat that appears mid-run, with or without older history
+            chatIds.push(`n${i}`);
+            if (rnd(2)) {
+              history(b, `n${i}`, 2 + rnd(8));
+              withHistory.add(`n${i}`);
+            }
+          }
           const c = chatIds[rnd(chatIds.length)];
-          // Late history only onto chats that have a cursor (see the todo test).
-          const old = rnd(5) === 0 && !!S.getBookmark('a', c)?.cursor;
+          // Late history only after the first look, or once a brand-new chat has its cursor (see the todo test).
+          const old = rnd(5) === 0 && (looked.has(c) || !!S.getBookmark('a', c)?.cursor);
           const count = 1 + rnd(old ? 30 : 12);
           for (let j = 0; j < count; j++) {
             const ts = old ? SINCE - 1000 - rnd(100000) : later(rnd(1000));
@@ -2358,13 +2420,15 @@ for (const crashes of [false, true]) {
             if (!old) for (const id of ids) want.add(id);
           }
         } else if (op < 7) await step(!crashes || rnd(3) > 0);
-        else if (op === 7) {
+        else if (op === 7) { // read_chat marks its chat read up to the newest message, whatever it showed
           const c = chatIds[rnd(chatIds.length)];
-          if (b.chats.has(c)) for (const m of await S.callTool('read_chat', { chat_id: c, agent_name: 'a', limit: 100 })) shown.add(m.id);
+          if (b.chats.has(c)) {
+            await S.callTool('read_chat', { chat_id: c, agent_name: 'a', limit: 100 });
+            for (const m of b.chats.get(c)) shown.add(m.id);
+          }
         } else if (op === 8) await S.callTool('list_unread', { agent_name: 'a', limit: 100 });
         else S._resetLedger();
       }
-      // read_chat marks its chat read up to the newest message, whatever it showed.
       for (let i = 0; ; i++) {
         const r = await step(true);
         if (!r.messages.length && !r.has_more) break;
