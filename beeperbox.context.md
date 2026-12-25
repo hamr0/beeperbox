@@ -171,8 +171,8 @@ Full-text search across all messages in all chats. Hits include `chat_id` + `net
 
 The **watch primitive** — a passive "what's new since I last looked?" feed for a poll loop. Returns every message that arrived after an opaque `cursor`, across all recent chats (or one chat if `chat_id` is given). **Read-only: it never marks anything read, never archives, never mutates** — call it as often as you like with zero side effects.
 
-**Arguments:** `{cursor?: string, chat_id?: string, limit?: integer(1..100) = 50}`.
-**Returns:** `{cursor: string, messages: Message[], has_more: boolean, seeded?: true}`.
+**Arguments:** `{cursor?: string, chat_id?: string, limit?: integer(1..100) = 50, agent_name?: string}`.
+**Returns:** `{cursor: string, messages: Message[], has_more: boolean, seeded?: true, gaps?: string[]}`.
 
 How the loop works:
 
@@ -193,7 +193,9 @@ while (true) {
 }
 ```
 
-**Restart-resumable.** The cursor is opaque and fully stateless server-side — save it to disk and resume across a process or container restart with no missed or duplicated messages. Same-millisecond messages are deduplicated by id, so the classic seed/poll/dedup off-by-ones don't apply.
+**With `agent_name` (opt-in): the agent's own read pointer.** The loop is the same, but beeperbox asks Beeper what came after that agent's pointer in each of the 100 most recent chats, instead of comparing timestamps. Out-of-order messages are not skipped and there are no `gaps`. The pointer moves only when you pass the returned `cursor` back, so an unconfirmed batch comes again after a crash. The pointer is shared with `read_chat` and `agent_unread_count`: a message you already saw with `read_chat` (same name) does not come again. Messages stamped before the agent's first use are history: `read_chat` returns them, polls never do. Cost: about 100 requests per poll (0.6 to 0.8 s on a desktop, not measured on a Raspberry Pi), so poll less often than without a name. A cursor from a poll without `agent_name` is refused; omit it on the first call. Limit: in a chat you have no pointer for yet, a new message can be missed if Beeper loads 20 or more old messages on top of it first.
+
+**Restart-resumable.** Without `agent_name`, the cursor is opaque and fully stateless server-side — save it to disk and resume across a process or container restart with no missed or duplicated messages. Same-millisecond messages are deduplicated by id, so the classic seed/poll/dedup off-by-ones don't apply.
 
 **Includes your own messages on purpose.** `sender.is_self` may be `true` — the owner messaging themselves in Note to self is a real inbound signal (often the command channel for an assistant). **To stop an agent from answering its own sends, branch on `source`, not `is_self`** (see the Message schema below): `source: "api"` means *this* beeperbox sent it via `send_message`/`note_to_self` — skip it; `source: "external"` is everything else, the human owner's own messages included.
 
@@ -207,7 +209,7 @@ Send a text message to a chat. Markdown supported.
 **Returns:** `{chat_id, message_id, pending_message_id, resolved, client_tag, status: "sent"}` (plus `kept_unread` / `keep_unread_warning` when `keep_unread` was requested).
 **Note:** `message_id` is the **final bridge id** when beeperbox could resolve it (`resolved: true`), else the `pendingMessageID` (`resolved: false`). `pending_message_id` is always the raw pending id. Use `message_id` for downstream `react_to_message`. The resolution is what lets the echo-guard match read-backs by **exact id**, not text (see the Message schema caveat).
 **`keep_unread` (default false):** sending moves Beeper's read marker, so a chat that was unread becomes read. With `keep_unread: true`, beeperbox checks the chat first and, if it was unread (`unread_count > 0` or `marked_unread`), re-flags it unread after the send. `kept_unread` is `true` only when re-flagged; `false` when the chat was already read (left read) or the flag could not be set (then `keep_unread_warning` says why). It never fails or repeats the send. The exact unread divider position cannot be restored (Beeper limitation).
-**Agent unread:** a send does not move any agent's bookmark, so messages that arrived since your last `read_chat` still count in `agent_unread_count`. Before an agent's first `read_chat` of a chat the count is Beeper's `unread_count`, which a send does clear.
+**Agent unread:** a send does not move any agent's bookmark, so messages that arrived since you last read the chat (`read_chat` or a confirmed `poll_messages`) still count in `agent_unread_count`. While an agent has no pointer for a chat the count is Beeper's `unread_count`, which a send does clear.
 **`client_tag` (echo-guard):** optional idempotency/echo key. beeperbox records it against this send and echoes it back on the message — marked `source: "api"` — when it reappears in `poll_messages` / `read_chat`. Lets an agent recognize and skip its own programmatic sends without a brittle text-prefix hack (see `poll_messages` and the Message schema).
 
 ### `note_to_self`
@@ -278,7 +280,7 @@ Two normalized shapes. Learn them once and every tool returns the same thing.
 | `last_message_at` | ISO 8601. Use for recency sorting. |
 | `unread_count` | Integer. Prioritization signal. |
 | `marked_unread` | Boolean. True when the chat is manually flagged unread (Beeper "mark as unread"), even if `unread_count` is 0. |
-| `agent_unread_count` | Integer, on `get_chat` and `list_unread` only (not `list_inbox`, not note-to-self), and only when the call passes `agent_name`. That agent's own unread count: messages from others (reactions excluded) since its last `read_chat` (with the same `agent_name`) of this chat, independent of the human's Beeper read state. Before the agent's first `read_chat` of the chat it is Beeper's `unread_count`, so the human reading changes it until then. Only `read_chat` with `agent_name` moves it forward; `send_message`, `poll_messages`, the webhook and `list_*` never do. Stored as a Beeper cursor plus read message ids in `agent-bookmarks.json` beside the sent-ledger. Limit: `list_unread` decides "nothing new" from Beeper's latest-message preview, which can lag behind the actual messages (seen in 2 of 100 live chats), so the count can be 0 while something newer exists; `get_chat` asks for the messages and does not take this shortcut. |
+| `agent_unread_count` | Integer, on `get_chat` and `list_unread` only (not `list_inbox`, not note-to-self), and only when the call passes `agent_name`. That agent's own unread count: messages from others (reactions excluded) since its last `read_chat` or confirmed `poll_messages` (with the same `agent_name`) of this chat, independent of the human's Beeper read state. While the agent has no pointer for the chat it is Beeper's `unread_count`, so the human reading changes it until then; a first `poll_messages` sets one for every listed chat. Messages stamped before the agent's first use never count. `send_message`, the webhook, `list_*` and calls without `agent_name` never move it. Stored as a Beeper cursor plus read message ids in `agent-bookmarks.json` beside the sent-ledger. Limit: `list_unread` decides "nothing new" from Beeper's latest-message preview, which can lag behind the actual messages (seen in 2 of 100 live chats), so the count can be 0 while something newer exists; `get_chat` asks for the messages and does not take this shortcut. |
 | `agent_unread_capped` | Only present (`true`) when `agent_unread_count` is a lower bound: counting stopped after 100 messages and more exist. |
 
 ### `Message`

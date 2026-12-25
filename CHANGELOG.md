@@ -19,13 +19,15 @@ Follow-up to #48: a `keep_unread` fix for merged chats (not yet confirmed on a r
 ### Breaking
 
 - **`agent_unread_count` / `agent_unread_capped` are returned only when the call passes `agent_name`.** v0.11.0 returned them on every `get_chat` and `list_unread`. Add `agent_name` (any name you choose) to `list_unread` or `get_chat` to get them; `read_chat` with the same name moves the read pointer. Without it you get Beeper's own `unread_count` and `marked_unread`, nothing is stored and no extra requests are made; `list_unread` then lists only chats with `unread_count > 0` or `marked_unread`.
-- **Only `read_chat` with `agent_name` moves that agent's read pointer.** `send_message` no longer does. Before an agent's first `read_chat` of a chat its count is Beeper's own, which a send clears; after it, only `read_chat` with the same name lowers it.
+- **`send_message` no longer moves the agent's read pointer.** Only `read_chat` and confirmed `poll_messages` batches with the same `agent_name` do. While an agent has no pointer for a chat its count is Beeper's own, which a send clears.
 - **`agent-positions.json` is no longer used.** It is moved aside, not converted, the first time a call passes `agent_name`. Read pointers now live in `agent-bookmarks.json` beside `sent-ledger.json`.
 - **The webhook runs only with the HTTP server.** On v0.11.0 a `--stdio` process with `BEEPERBOX_WEBHOOK_URL` set delivered too, so one started beside the HTTP server delivered every batch twice. It now only logs that the webhook was not started. If you ran only `--stdio`, run the HTTP server to keep getting deliveries.
 
 ### Added
 
-- **`agent_name` on `list_unread`, `get_chat` and `read_chat`.** Each name has its own read pointer per chat, independent of other agents and of the human. Before an agent's first `read_chat` of a chat, its count is Beeper's `unread_count` (which the human reading, or a send, clears). `marked_unread` is Beeper's flag for the human and stays set until the human opens the chat, even if the agent has read or answered it; `agent_unread_count` is the agent's own count.
+- **`agent_name` on `list_unread`, `get_chat`, `read_chat` and `poll_messages`.** Each name has its own read pointer per chat, independent of other agents and of the human. While an agent has no pointer for a chat, its count is Beeper's `unread_count` (which the human reading, or a send, clears). Messages from before the agent's first use are history: `read_chat` returns them, but they never count as new. `marked_unread` is Beeper's flag for the human and stays set until the human opens the chat, even if the agent has read or answered it; `agent_unread_count` is the agent's own count.
+
+- **`poll_messages` with `agent_name` follows that agent's read pointer instead of timestamps.** Out-of-order messages are not skipped, there are no `gaps`, and a batch counts as read only when its cursor is passed back, so it comes again after a crash. It asks each of the 100 most recent chats on every poll: about 100 requests, 0.6 to 0.8 s on a desktop, not measured on a Raspberry Pi. Without `agent_name` nothing changes, and the webhook does not use it yet.
 
 ### Fixed
 
@@ -40,8 +42,9 @@ Follow-up to #48: a `keep_unread` fix for merged chats (not yet confirmed on a r
 
 ### Known issues
 
-- `poll_messages` and the webhook can skip a message that Beeper timestamps earlier than one already delivered. Not new in this version; a fix is planned for the next release.
-- `poll_messages` and the webhook stop paging a chat at the first page holding a message older than the cursor. If Beeper lists an out-of-order older message among new ones, older new messages in that chat can be skipped, without a `gaps` entry. Same planned fix as above (per-chat cursors, next release).
+- `poll_messages` without `agent_name` and the webhook can skip a message that Beeper timestamps earlier than one already delivered. Not new in this version. `poll_messages` with `agent_name` does not have this; the plan is to move both over in the next release.
+- `poll_messages` without `agent_name` and the webhook stop paging a chat at the first page holding a message older than the cursor. If Beeper lists an out-of-order older message among new ones, older new messages in that chat can be skipped, without a `gaps` entry. Same planned fix as above.
+- With `agent_name`, `poll_messages` can miss a new message in a chat the agent has no pointer for yet, if Beeper loads 20 or more old messages on top of it before it is delivered. Found with a stub, not seen on real Beeper.
 - With `agent_name`, `list_unread` can report `agent_unread_count` 0 when Beeper's chat preview lags behind the newest message. The lag can last (seen live on 3 of 100 chats, behind by days). `get_chat` is not affected.
 
 ## [0.11.0] — 2026-12-02 `[MINOR]`

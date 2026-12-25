@@ -293,7 +293,7 @@ no bookmark yet = Beeper's unreadCount (no request, never capped, nothing stored
 - **Ties.** WhatsApp keys are the server timestamp in seconds, so messages in the same second share a key and `after` is strictly greater-than. Bookmarking one cursor behind, plus the ids already read, keeps a same-second message from being skipped.
 - **Cursor safety.** Beeper answers a garbage cursor or another chat's cursor with HTTP 200 and empty or unrelated history. Bookmarks are stored under their chat, and only cursors Beeper issued for that chat are used. An empty `after` page has `newestCursor: null`; the bookmark is kept.
 - **Bounded count.** The `after` paging stops at 100 items; more sets `agent_unread_capped: true` (same meaning as v0.11.0: the count is a lower bound).
-- **Before the first `read_chat`.** The count is Beeper's `unreadCount`, so it follows the human reading. There is no seeding from `lastReadMessageSortKey`; the pointer exists only once the agent has read the chat.
+- **Before the agent has a pointer for the chat** (set by `read_chat` or a first `poll_messages`, §11.2). The count is Beeper's `unreadCount`, so it follows the human reading. There is no seeding from `lastReadMessageSortKey`; messages from before the agent's first use never count (§11.2).
 - **Cheap path.** In `list_unread`, a chat whose latest-message preview id is already in the bookmark's ids counts 0 with no request. Every other bookmarked chat costs a request per count. Limit: Beeper's preview can lag behind the actual messages (seen in 2 of 100 live chats), so `list_unread` can count 0 while something newer exists; `get_chat` does not take this shortcut.
 - **Merged chats** use the merged chat's own cursor; Beeper does the mixing.
 - **Storage.** The bookmarks file replaces `agent-positions.json`; the v0.11.0 file is moved aside, not converted.
@@ -306,7 +306,7 @@ no bookmark yet = Beeper's unreadCount (no request, never capped, nothing stored
 
 **Modules.** 1 bookmark store + `agent_name` · 2 `get_chat` / `list_unread` count via the cursor (old sortKey position code deleted) · 3 `read_chat` sets the bookmark, `send_message` stops moving it · 4 docs, CHANGELOG, release v0.12.0 (MINOR: new optional argument and changed runtime behaviour: a send no longer moves the agent's pointer, and agent read state is opt-in).
 
-### 11.2 Planned: `poll_messages` and the webhook on the same agent pointer (v0.12.0, POC first)
+### 11.2 In progress: `poll_messages` and the webhook on the same agent pointer (v0.12.0)
 
 **Problem.** `poll_messages` keeps its own marker, one timestamp for every chat (`{ts, ids}`), and decides what is new by comparing times. Beeper's order inside a chat is not timestamp order (live: 25 inversions across 10 of 100 chats), so two bugs follow, both proven with a stub: a message stamped earlier than the marker is never delivered, and paging stops at the first out-of-order older message, which strands newer ones without a `gaps` entry. The webhook runs the same code. §11.1 already solved "what is new for this agent in this chat" with Beeper's own cursor; `poll_messages` asks the same question.
 
@@ -323,16 +323,25 @@ no bookmark yet = Beeper's unreadCount (no request, never capped, nothing stored
 - **Delivery is confirmed, not assumed.** Handing messages over does not move the pointer: an agent that crashes before handling them must get them again. It moves when the agent comes back for the next batch, and for the webhook on a 2xx. Both work this way today.
 - **Never marks anything read in Beeper**, and never moves another agent's pointer.
 
-**Go / no-go: the POC must answer these, read-only on the live account.**
-1. **Which chats changed?** Asking all of them on every poll is too slow, and `lastActivity` was behind in 10 of 300 chats. Needed: a signal in the chat list that never misses a new message, checked against an independent source.
-2. **Where does an agent start in a chat it has no pointer for?** No replay of old messages, and the first new one is not missed, including in a chat that did not exist or was not in the list when the agent started.
-3. **Do existing callers keep working?** multis passes a saved `{ts, ids}` cursor and no `agent_name`; `webhook-state.json` holds the same cursor and maybe a pending batch. After the upgrade neither may lose or repeat a message.
+- **An agent behaves like a device (decided 2026-12-25).** Beeper loads old history late (POC: 465 messages from 2017-2024 appeared behind the pointer about a second after a first read) and its cursor reports it as new. That is normal: a new device shows history without announcing it. So each agent has one start moment, `since`, set on its first use. A message stamped before `since` is history: `read_chat` returns it, but it is never counted or delivered as new. An existing agent carries on from its pointers, however long it was away. One rule, in the one function that answers "what is new for this agent in this chat", used by the count and by `poll_messages`.
+- **Every poll asks every listed chat.** One chat-list request, then `after` the pointer for each of the first 100 chats. No "which chat changed" signal: the chat list's preview and `lastActivity` can be behind.
+- **The returned `cursor` is the confirmation.** It carries the agent's name and, only for chats in this batch, the pointer's cursor at delivery plus the delivered ids. Passing it back marks those ids read; an entry whose cursor no longer matches (the agent read the chat meanwhile, or an old cursor was sent) is ignored. Ids are only added, so nothing rewinds. The server keeps no pending batch.
 
-A no on 1 or 2 stops this design; it is not worked around. If it stops, v0.12.0 ships with both bugs listed as known issues.
+**POC results (2026-12-25, read-only, live).**
+- Asking 100 chats: 433 ms one at a time, 304 ms at 4 in parallel, warm. Cold start after a restart: not measured.
+- Starting pointer from the newest page: `after` returned exactly the messages that appeared in 560 of 560 chats; control, one message older, returned one more in 448 of 448. The only arrivals were old history.
+- `preview.sortKey` is not a safe starting pointer: behind in 12 of 1367 chats.
+- **Not proven:** real new messages (none arrived in 25 minutes), chats entering the first 100, merged chats. Existing cursors were tested on a stub only.
+
+**Module 1 live (2026-12-25, two `/help` to BotFather).** Every message and reply once, including across a restart; an unconfirmed batch came again; a reply stamped earlier than our own message was delivered; two agents independent. Cost: 101 to 102 requests, 0.56 to 0.84 s per poll, idle or not. The timestamp path makes only a few requests when idle.
+
+**Known gap.** A chat the agent has no pointer for is read newest-first until a whole page is older than `since`. If Beeper loads a page or more of old history on top of a new message before it is delivered, that message is missed. Found by the randomized test, which now leaves this case out; a `todo` test reproduces it. Not seen on real Beeper.
+
+**Accepted.** A late message stamped before the agent's `since` is treated as history. A chat outside the first 100 is seen once a new message brings it into the list, as today.
 
 **Out of scope.** Beeper's WebSocket (`/v1/ws`) as the source of messages: its docs say delivery is at-most-once with no replay after a disconnect. The POC may use it to check answers. Also out: a new tool, marking anything read in Beeper, resetting a pointer to a date.
 
-**Modules (after a go).** 1 `poll_messages` on the pointer · 2 existing cursors carried over · 3 webhook on the pointer · 4 delete the timestamp cursor code, docs, CHANGELOG.
+**Modules.** 1 `since` + `poll_messages` with `agent_name` on the pointer (built, opt-in, v0.12.0). Next release, only after the cost is measured on a Raspberry Pi: 2 callers without `agent_name` (multis): old `{ts, ids}` cursors carried over, a generated name inside the cursor · 3 webhook on the pointer · 4 delete the timestamp cursor code, docs, CHANGELOG.
 
 Candidates discussed, not built:
 
