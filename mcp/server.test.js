@@ -1558,11 +1558,48 @@ const chatRaw = (o = {}) => ({ id: 'c1', title: 'one', accountID: 'matrix', unre
 const count = async (args) => (await S.callTool('get_chat', { chat_id: 'c1', ...args })).agent_unread_count;
 const afterCalls = (calls) => calls.filter((k) => k.includes('direction=after'));
 
-test('agent unread: no bookmark -> Beeper\'s unreadCount, no /messages request, nothing stored', () => withLedger(async () => {
-  const calls = stubAgent({ chats: [chatRaw({ unreadCount: 4, lastReadMessageSortKey: '1' })], history: { c1: items(1, 9) } });
-  assert.equal(await count(), 4);
-  assert.ok(!calls.some((k) => k.includes('/messages')));
-  assert.ok(!fs.existsSync(bmFile()));
+// No bookmark: the first count seeds one at Beeper's read marker.
+test('agent seed: the human reading after the first count leaves the agent count unchanged', () => withLedger(async () => {
+  const chat = chatRaw({ unreadCount: 2, lastReadMessageSortKey: '1' });
+  stubAgent({ chats: [chat], history: { c1: items(1, 3) } });
+  assert.equal(await count(), 2);
+  Object.assign(chat, { unreadCount: 0, lastReadMessageSortKey: '3' });
+  assert.equal(await count(), 2);
+  assert.equal((await S.callTool('list_unread', {}))[0].agent_unread_count, 2);
+}));
+
+test('agent seed: counts incoming after the read marker, not reactions or our own sends', () => withLedger(async () => {
+  const history = { c1: [item(1), item(2), item(3), item(4), item(5, { isHidden: true, text: undefined }), item(6, { isSender: true }), item(7)] };
+  stubAgent({ chats: [chatRaw({ unreadCount: 1, lastReadMessageSortKey: '2' })], history });
+  assert.equal(await count(), 3); // m3, m4, m7
+  assert.deepEqual(S.getBookmark('default', 'c1'), { cursor: '2', ids: [] });
+}));
+
+test('agent seed: no lastReadMessageSortKey (missing or empty) -> 0, no request, nothing stored', () => withLedger(async () => {
+  for (const marker of [undefined, '']) {
+    const calls = stubAgent({ chats: [chatRaw({ unreadCount: 4, lastReadMessageSortKey: marker })], history: { c1: items(1, 9) } });
+    assert.equal(await count(), 0);
+    assert.ok(!calls.some((k) => k.includes('/messages')));
+    assert.ok(!fs.existsSync(bmFile()));
+  }
+}));
+
+test('agent seed: each agent_name seeds at the marker of its own first count', () => withLedger(async () => {
+  const chat = chatRaw({ unreadCount: 9, lastReadMessageSortKey: '2' });
+  stubAgent({ chats: [chat], history: { c1: items(1, 5) } });
+  assert.equal(await count({ agent_name: 'a' }), 3);
+  chat.lastReadMessageSortKey = '4';
+  assert.equal(await count({ agent_name: 'b' }), 1);
+  assert.equal(await count({ agent_name: 'a' }), 3);
+}));
+
+test('agent seed: more than one page after the read marker is paged, up to the cap', () => withLedger(async () => {
+  for (const [chats, n, want, capped] of [['a', 46, 45, undefined], ['b', 151, 100, true]]) {
+    stubAgent({ chats: [chatRaw({ unreadCount: 8, lastReadMessageSortKey: '1' })], history: { c1: items(1, n) } });
+    const c = await S.callTool('get_chat', { chat_id: 'c1', agent_name: chats });
+    assert.equal(c.agent_unread_count, want);
+    assert.equal(c.agent_unread_capped, capped);
+  }
 }));
 
 test('agent unread: counts after the cursor, not the ids already read, our own sends or reactions', () => withLedger(async () => {
@@ -1584,12 +1621,11 @@ test('agent unread: a message sharing the newest read key, arriving later, is st
 }));
 
 test('agent unread: two agent_names are independent', () => withLedger(async () => {
-  stubAgent({ chats: [chatRaw({ unreadCount: 7 })], history: { c1: items(1, 5) } });
+  stubAgent({ chats: [chatRaw()], history: { c1: items(1, 5) } });
   S.setBookmark('a', 'c1', { cursor: '4', ids: ['m4', 'm5'] });
   S.setBookmark('b', 'c1', { cursor: '1', ids: ['m1', 'm2'] });
   assert.equal(await count({ agent_name: 'a' }), 0);
   assert.equal(await count({ agent_name: 'b' }), 3);
-  assert.equal(await count(), 7); // "default" has no bookmark
   const out = await S.callTool('list_unread', { agent_name: 'b' });
   assert.equal(out[0].agent_unread_count, 3);
 }));
@@ -1865,7 +1901,7 @@ test('read_chat bookmark: a same-second message arriving after the read is count
 }));
 
 test('read_chat bookmark: written for that agent_name only', () => withLedger(async () => {
-  stubAgent({ chats: [chatRaw({ unreadCount: 3 })], history: { c1: items(1, 3) } });
+  stubAgent({ chats: [chatRaw({ lastReadMessageSortKey: '0' })], history: { c1: items(1, 3) } });
   await read({ agent_name: 'a' });
   assert.equal(await count({ agent_name: 'a' }), 0);
   assert.equal(await count({ agent_name: 'b' }), 3);

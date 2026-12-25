@@ -754,7 +754,7 @@ const TOOLS = [
   },
   {
     name: 'get_chat',
-    description: 'Fetch metadata for one specific chat by ID. Returns the same Chat schema as list_inbox so the caller does not need to learn a second shape. Use this when you have a chat ID from a previous call (e.g. from list_inbox or search_messages) and need its current state — most often to check unread_count, last_message_at, or title before replying. Also carries agent_unread_count: your own unread count for this chat (messages from others since you, as agent_name, last read_chat\'d it; before your first read_chat, Beeper\'s own unread count); agent_unread_capped:true means the count is a lower bound.',
+    description: 'Fetch metadata for one specific chat by ID. Returns the same Chat schema as list_inbox so the caller does not need to learn a second shape. Use this when you have a chat ID from a previous call (e.g. from list_inbox or search_messages) and need its current state — most often to check unread_count, last_message_at, or title before replying. Also carries agent_unread_count: your own unread count for this chat (messages from others, reactions excluded, since you, as agent_name, last read_chat\'d it; before your first read_chat, the first count starts at Beeper\'s read marker, and the human reading after that does not change it); agent_unread_capped:true means the count is a lower bound.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1098,12 +1098,18 @@ async function fetchMessages(chatID, max, { reached, after } = {}) {
 const AGENT_UNREAD_MAX = 100;
 
 // Agent unread for one RAW chat: messages after the bookmark's cursor that are
-// not already read, not ours and not hidden (reactions). No bookmark → Beeper's
-// own unread count. `previewShortcut`: a latest message already read means 0
-// with no request. Returns { count, capped } or null on failure.
+// not already read, not ours and not hidden (reactions). No bookmark yet: the
+// first count seeds one at Beeper's read marker (no marker: 0, nothing stored),
+// so the human reading afterwards changes nothing. `previewShortcut`: a latest
+// message already read means 0 with no request. Returns { count, capped } or
+// null on failure.
 async function agentUnreadFor(raw, agentName, { previewShortcut } = {}) {
-  const bookmark = getBookmark(agentName, raw.id);
-  if (!bookmark) return { count: raw.unreadCount || 0, capped: false };
+  let bookmark = getBookmark(agentName, raw.id);
+  if (!bookmark) {
+    if (!raw.lastReadMessageSortKey) return { count: 0, capped: false };
+    bookmark = { cursor: String(raw.lastReadMessageSortKey), ids: [] };
+    setBookmark(agentName, raw.id, bookmark);
+  }
   const read = new Set(bookmark.ids);
   if (previewShortcut && read.has(String(raw.preview?.id))) return { count: 0, capped: false };
   try {

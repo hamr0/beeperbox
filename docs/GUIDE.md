@@ -540,7 +540,8 @@ Chat:
   agent_unread_count    integer (get_chat / list_unread only): YOUR unread count, per agent_name (optional argument of
                         list_unread / get_chat / read_chat, default "default"), independent of the human's Beeper read state.
                         Only read_chat moves it (to the newest message, regardless of limit); send_message, poll_messages,
-                        webhook and list_* never do. Before your first read_chat of a chat it is Beeper's own unread count.
+                        webhook and list_* never do. Before your first read_chat of a chat, the first count starts at Beeper's read
+                        marker; after that the human reading doesn't change it; reactions don't count.
                         One bookmark per agent and chat in agent-bookmarks.json beside sent-ledger.json.
   agent_unread_capped   true only when agent_unread_count is a lower bound (more than 100 messages since your bookmark)
 
