@@ -760,6 +760,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         chat_id: { type: 'string', description: 'The chat ID to fetch (the `id` field from any Chat object returned by list_inbox or get_chat).' },
+        agent_name: { type: 'string', description: 'Optional (default "default"). Whose read state to use: each agent name has its own, and one agent reading never changes another\'s.' },
       },
       required: ['chat_id'],
       additionalProperties: false,
@@ -773,6 +774,7 @@ const TOOLS = [
       properties: {
         chat_id: { type: 'string', description: 'The chat ID to read from (the `id` field from any Chat object).' },
         limit: { type: 'integer', description: 'Max messages to return (default 20)', default: 20, minimum: 1, maximum: 100 },
+        agent_name: { type: 'string', description: 'Optional (default "default"). Whose read state to use: each agent name has its own, and one agent reading never changes another\'s.' },
       },
       required: ['chat_id'],
       additionalProperties: false,
@@ -865,6 +867,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         limit: { type: 'integer', description: 'Max chats to return (default 20)', default: 20, minimum: 1, maximum: 100 },
+        agent_name: { type: 'string', description: 'Optional (default "default"). Whose read state to use: each agent name has its own, and one agent reading never changes another\'s.' },
       },
       additionalProperties: false,
     },
@@ -980,6 +983,81 @@ async function pollMessages(args) {
   const out = { cursor: encodeCursor(next), messages: tagged, has_more: hasMore };
   if (gaps.length) out.gaps = gaps;
   return out;
+}
+
+// ─── agent bookmarks ──────────────────────────────────────────────
+// Each agent's own read state per chat, independent of the human's Beeper read
+// marker: { agent_name: { chat_id: { cursor, ids } } } — a Beeper-issued cursor
+// plus the message ids already read at/after it. Stored beside the sent-ledger.
+function bookmarksPath() {
+  return path.join(path.dirname(ledgerPath()), 'agent-bookmarks.json');
+}
+
+let bookmarks = null;
+let bookmarksPersistWarned = false;
+
+function bookmarksLog(m) { process.stderr.write(`[beeperbox-mcp] agent-bookmarks: ${m}\n`); }
+
+// Caller-supplied, so bounded like client_tag.
+function agentKey(agentName) {
+  return String(agentName || 'default').slice(0, CLIENT_TAG_MAX);
+}
+
+// Both levels are keyed by caller-supplied strings: null prototypes keep
+// "__proto__" / "constructor" ordinary keys.
+const nullProto = (obj) => Object.assign(Object.create(null), obj);
+
+const isPlainObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+const isBookmark = (b) => isPlainObject(b) && typeof b.cursor === 'string'
+  && Array.isArray(b.ids) && b.ids.every((id) => typeof id === 'string');
+
+function loadBookmarks() {
+  if (bookmarks) return bookmarks;
+  bookmarks = Object.create(null);
+  // v0.11.0 kept sortKey positions, which cannot become cursors.
+  const old = path.join(path.dirname(ledgerPath()), 'agent-positions.json');
+  if (fs.existsSync(old)) bookmarksLog(`${old} is no longer used; ${moveAside(old, 'replaced')}`);
+  const file = bookmarksPath();
+  let raw;
+  try { raw = fs.readFileSync(file, 'utf8'); } catch (e) {
+    if (e.code !== 'ENOENT') {
+      bookmarksLog(`${file} unreadable (${e.code || e.message}); ${moveAside(file, 'unreadable')}; starting empty`);
+    }
+    return bookmarks;
+  }
+  let j;
+  let reason = null;
+  try { j = JSON.parse(raw); } catch (e) { reason = `not valid JSON (${e.message})`; }
+  if (!reason && !(isPlainObject(j) && Object.values(j).every((chats) => isPlainObject(chats) && Object.values(chats).every(isBookmark)))) {
+    reason = 'not {agent: {chat: {cursor, ids}}}';
+  }
+  if (reason) {
+    bookmarksLog(`${file} is corrupt (${reason}); ${moveAside(file, 'corrupt')}; starting empty`);
+    return bookmarks;
+  }
+  for (const [agent, chats] of Object.entries(j)) bookmarks[agent] = nullProto(chats);
+  return bookmarks;
+}
+
+function getBookmark(agentName, chatID) {
+  return loadBookmarks()[agentKey(agentName)]?.[chatID];
+}
+
+// The only writer of bookmarks.
+function setBookmark(agentName, chatID, { cursor, ids }) {
+  const all = loadBookmarks();
+  const agent = agentKey(agentName);
+  if (!all[agent]) all[agent] = Object.create(null);
+  all[agent][chatID] = { cursor, ids };
+  try {
+    writeJsonAtomic(bookmarksPath(), all);
+  } catch (e) {
+    // Best-effort: a bookmark that fails to persist must never fail a tool call.
+    if (!bookmarksPersistWarned) {
+      bookmarksPersistWarned = true;
+      bookmarksLog(`persist failed (${e.code || e.message}) — bookmarks are in-memory only for this run`);
+    }
+  }
 }
 
 // ─── agent unread positions ───────────────────────────────────────
@@ -1870,6 +1948,7 @@ module.exports = {
   callTool,
   normalizeChat,
   TOOL_NAMES: TOOLS.map((t) => t.name),
+  TOOLS,
   BIND_ADDR,
   ledgerPath,
   webhookConfig,
@@ -1895,7 +1974,10 @@ module.exports = {
   addResolvedId,
   loadLedger,
   // test hook: drop the in-memory ledger so a test can re-load from a fresh path
-  _resetLedger: () => { ledger = null; ledgerPersistWarned = false; positions = null; positionsPersistWarned = false; },
+  _resetLedger: () => { ledger = null; ledgerPersistWarned = false; positions = null; positionsPersistWarned = false; bookmarks = null; bookmarksPersistWarned = false; },
+  bookmarksPath,
+  getBookmark,
+  setBookmark,
   positionsPath,
   loadPositions,
   advancePosition,

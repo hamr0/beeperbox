@@ -1837,3 +1837,61 @@ test('atomic write: the tmp file is per-process, so two processes never share on
   try { S.advancePosition('c1', '10'); } finally { fs.writeFileSync = origWrite; }
   assert.deepEqual(paths, [`${S.positionsPath()}.${process.pid}.tmp`]);
 }));
+
+// ── agent bookmarks (PRD §11.1 module 1): the store ───────────────
+const bmFile = () => S.bookmarksPath();
+const bmDir = () => fs.readdirSync(path.dirname(bmFile()));
+const writeBm = (body) => fs.writeFileSync(bmFile(), body);
+
+test('bookmark store: lives beside the sent-ledger, survives a restart, one entry per (agent, chat)', () => withLedger(async () => {
+  assert.equal(bmFile(), path.join(path.dirname(S.ledgerPath()), 'agent-bookmarks.json'));
+  S.setBookmark('a', 'c1', { cursor: 'k1', ids: ['m1'] });
+  S.setBookmark('b', 'c1', { cursor: 'k2', ids: ['m2'] });
+  S._resetLedger();
+  assert.deepEqual(S.getBookmark('a', 'c1'), { cursor: 'k1', ids: ['m1'] });
+  assert.deepEqual(S.getBookmark('b', 'c1'), { cursor: 'k2', ids: ['m2'] });
+  assert.equal(S.getBookmark('a', 'c2'), undefined);
+  assert.equal(S.getBookmark('nobody', 'c1'), undefined);
+}));
+
+test('bookmark store: agent_name defaults to "default" and is length-bounded like client_tag', () => withLedger(async () => {
+  S.setBookmark(undefined, 'c1', { cursor: 'k', ids: [] });
+  assert.equal(S.getBookmark('default', 'c1').cursor, 'k');
+  S.setBookmark('x'.repeat(1000), 'c1', { cursor: 'long', ids: [] });
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(bmFile(), 'utf8'))).map((k) => k.length).sort((a, b) => a - b), [7, 256]);
+}));
+
+test('bookmark store: an agent_name or chat_id of __proto__ is an ordinary key', () => withLedger(async () => {
+  S.setBookmark('__proto__', '__proto__', { cursor: 'p', ids: [] });
+  assert.equal(({}).__proto__.cursor, undefined);
+  assert.equal(S.getBookmark('other', 'c1'), undefined);
+  assert.equal(S.getBookmark('constructor', 'c1'), undefined);
+  S._resetLedger();
+  assert.equal(S.getBookmark('__proto__', '__proto__').cursor, 'p');
+}));
+
+for (const [what, body] of [['bad JSON', '{not json'], ['a bookmark without ids', '{"a":{"c1":{"cursor":"k"}}}'], ['a non-object agent', '{"a":5}']]) {
+  test(`bookmark store: a corrupt file (${what}) is moved aside and starts empty`, () => withLedger(async () => {
+    writeBm(body);
+    assert.equal(S.getBookmark('a', 'c1'), undefined);
+    assert.ok(bmDir().some((f) => f.startsWith('agent-bookmarks.json.corrupt-')));
+    assert.ok(!fs.existsSync(bmFile()));
+  }));
+}
+
+test('bookmark store: the v0.11.0 agent-positions.json is moved aside, not converted', () => withLedger(async () => {
+  const old = path.join(path.dirname(bmFile()), 'agent-positions.json');
+  fs.writeFileSync(old, '{"c1":"10"}');
+  assert.equal(S.getBookmark('default', 'c1'), undefined);
+  assert.ok(!fs.existsSync(old));
+  assert.equal(bmDir().filter((f) => f.startsWith('agent-positions.json.replaced-')).length, 1);
+}));
+
+test('bookmark store: list_unread, get_chat and read_chat take an optional agent_name', async () => {
+  const { TOOLS } = S;
+  for (const t of TOOLS) {
+    const has = !!t.inputSchema.properties.agent_name;
+    assert.equal(has, ['list_unread', 'get_chat', 'read_chat'].includes(t.name), t.name);
+    if (has) assert.ok(!(t.inputSchema.required || []).includes('agent_name'));
+  }
+});
