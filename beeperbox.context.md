@@ -136,11 +136,11 @@ Top recently active chats. Excludes note-to-self.
 
 ### `list_unread`
 
-Same as `list_inbox` but only chats where `unread_count > 0` or `marked_unread` is true (manually flagged unread, e.g. by `send_message` with `keep_unread`) or `agent_unread_count > 0` (your own unread count, see `Chat`).
+Same as `list_inbox` but only chats where `unread_count > 0` or `marked_unread` is true (manually flagged unread, e.g. by `send_message` with `keep_unread`). Agent read state is opt-in: only when you pass `agent_name` do results carry `agent_unread_count` (see `Chat`) and chats with `agent_unread_count > 0` get listed too.
 
 A chat can be listed with agent_unread_count 0 (the human has not read it in Beeper, but you have), so filter on agent_unread_count > 0 for "needs my attention".
 
-**Arguments:** `{limit?: integer(1..100) = 20, agent_name?: string = "default"}`.
+**Arguments:** `{limit?: integer(1..100) = 20, agent_name?: string}`.
 **Returns:** array of `Chat`.
 **Primary triage tool** — call this first to see what needs attention.
 
@@ -148,16 +148,16 @@ A chat can be listed with agent_unread_count 0 (the human has not read it in Bee
 
 Refresh one chat's metadata.
 
-**Arguments:** `{chat_id: string, agent_name?: string = "default"}`.
+**Arguments:** `{chat_id: string, agent_name?: string}`.
 **Returns:** `Chat`.
 
 ### `read_chat`
 
 Fetch the most recent messages from one chat. Messages are ordered oldest-first within the page.
 
-**Arguments:** `{chat_id: string, limit?: integer(1..100) = 20, agent_name?: string = "default"}`.
+**Arguments:** `{chat_id: string, limit?: integer(1..100) = 20, agent_name?: string}`.
 **Returns:** array of `Message`.
-**Side effect:** bookmarks this chat as read for `agent_name` up to its newest message, even if `limit` is smaller than the unread count (like opening a chat in Beeper); pass `limit >= agent_unread_count` to see every unread message (see `agent_unread_count` on `Chat`). It does not touch Beeper's read state or other agents' bookmarks.
+**Side effect:** only when `agent_name` is given (without it nothing is written): bookmarks this chat as read for that agent up to its newest message, even if `limit` is smaller than the unread count (like opening a chat in Beeper); pass `limit >= agent_unread_count` to see every unread message (see `agent_unread_count` on `Chat`). It does not touch Beeper's read state or other agents' bookmarks.
 
 ### `search_messages`
 
@@ -207,7 +207,7 @@ Send a text message to a chat. Markdown supported.
 **Returns:** `{chat_id, message_id, pending_message_id, resolved, client_tag, status: "sent"}` (plus `kept_unread` / `keep_unread_warning` when `keep_unread` was requested).
 **Note:** `message_id` is the **final bridge id** when beeperbox could resolve it (`resolved: true`), else the `pendingMessageID` (`resolved: false`). `pending_message_id` is always the raw pending id. Use `message_id` for downstream `react_to_message`. The resolution is what lets the echo-guard match read-backs by **exact id**, not text (see the Message schema caveat).
 **`keep_unread` (default false):** sending moves Beeper's read marker, so a chat that was unread becomes read. With `keep_unread: true`, beeperbox checks the chat first and, if it was unread (`unread_count > 0` or `marked_unread`), re-flags it unread after the send. `kept_unread` is `true` only when re-flagged; `false` when the chat was already read (left read) or the flag could not be set (then `keep_unread_warning` says why). It never fails or repeats the send. The exact unread divider position cannot be restored (Beeper limitation).
-**Agent unread:** a send does not move any agent's bookmark, so messages that arrived since your last `read_chat` still count in `agent_unread_count`.
+**Agent unread:** a send does not move any agent's bookmark, so messages that arrived since your last `read_chat` still count in `agent_unread_count`. Before an agent's first `read_chat` of a chat the count is Beeper's `unread_count`, which a send does clear.
 **`client_tag` (echo-guard):** optional idempotency/echo key. beeperbox records it against this send and echoes it back on the message — marked `source: "api"` — when it reappears in `poll_messages` / `read_chat`. Lets an agent recognize and skip its own programmatic sends without a brittle text-prefix hack (see `poll_messages` and the Message schema).
 
 ### `note_to_self`
@@ -278,7 +278,7 @@ Two normalized shapes. Learn them once and every tool returns the same thing.
 | `last_message_at` | ISO 8601. Use for recency sorting. |
 | `unread_count` | Integer. Prioritization signal. |
 | `marked_unread` | Boolean. True when the chat is manually flagged unread (Beeper "mark as unread"), even if `unread_count` is 0. |
-| `agent_unread_count` | Integer, on `get_chat` and `list_unread` only (not `list_inbox`, not note-to-self). The agent's own unread count, per `agent_name`: messages from others (reactions excluded) since that agent's last `read_chat` of this chat, independent of the human's Beeper read state. Before the agent's first `read_chat`, the first count starts at Beeper's read marker; after that the human reading doesn't change it; reactions don't count. A chat with no read marker counts 0. Only `read_chat` moves it forward; `send_message`, `poll_messages`, the webhook and `list_*` never do. Stored as a Beeper cursor plus read message ids in `agent-bookmarks.json` beside the sent-ledger. |
+| `agent_unread_count` | Integer, on `get_chat` and `list_unread` only (not `list_inbox`, not note-to-self), and only when the call passes `agent_name`. That agent's own unread count: messages from others (reactions excluded) since its last `read_chat` (with the same `agent_name`) of this chat, independent of the human's Beeper read state. Before the agent's first `read_chat` of the chat it is Beeper's `unread_count`, so the human reading changes it until then. Only `read_chat` with `agent_name` moves it forward; `send_message`, `poll_messages`, the webhook and `list_*` never do. Stored as a Beeper cursor plus read message ids in `agent-bookmarks.json` beside the sent-ledger. Limit: `list_unread` decides "nothing new" from Beeper's latest-message preview, which can lag behind the actual messages (seen in 2 of 100 live chats), so the count can be 0 while something newer exists; `get_chat` asks for the messages and does not take this shortcut. |
 | `agent_unread_capped` | Only present (`true`) when `agent_unread_count` is a lower bound: counting stopped after 100 messages and more exist. |
 
 ### `Message`

@@ -162,7 +162,7 @@ Every chat and message carries both `network` (machine slug: `whatsapp`, `telegr
 
 **`source` echo-guard.** On one Beeper account, both the owner's own typed messages and the agent's API replies are `sender.is_self === true`, so `is_self` can't stop an agent from answering its own sends. Every `Message` therefore carries `source` (`"api"` if *this* beeperbox sent it via `send_message`/`note_to_self`, else `"external"`) plus an echoed `client_tag`. The send tools record what they send to a ledger persisted in the config volume (`BEEPERBOX_SENT_LEDGER`); read-back tags the match. Match is best-effort and **unverified against a live account** (the standing CI-gate limitation); documented conservatively so a human re-typing identical text is never mis-tagged.
 
-**`send_message` `keep_unread` and agent unread positions.** A send marks the chat read in Beeper; `keep_unread:true` re-flags it unread afterwards (#48). Beeper can only re-flag the whole chat: the read marker moves forward only and the `messageID` on `/unread` is ignored, so the exact unread divider cannot be restored. Separately, the agent keeps its own read state, independent of the human's: one `sortKey` per chat in `agent-positions.json` beside the sent-ledger, seeded from Beeper's `lastReadMessageSortKey` and advanced only by `read_chat` and `send_message`. It surfaces as `agent_unread_count` on `get_chat` and `list_unread`, and `list_unread` also includes chats with `marked_unread` or `agent_unread_count > 0`.
+**`send_message` `keep_unread` and agent unread positions.** A send marks the chat read in Beeper; `keep_unread:true` re-flags it unread afterwards (#48). Beeper can only re-flag the whole chat: the read marker moves forward only and the `messageID` on `/unread` is ignored, so the exact unread divider cannot be restored. Separately, and only if a call passes `agent_name`, the agent keeps its own read pointer per chat, independent of the human's (§11.1).
 
 ### 6.3 Operational properties
 
@@ -287,15 +287,14 @@ unread     = GET /messages?cursor=<bookmark.cursor>&direction=after (paged)
 read_chat  = bookmark ← { cursor: oldestCursor of the newest page, ids: every id on that page }
              (marks the chat read up to its newest message, as v0.11.0 did, whatever the limit)
 send       = bookmark unchanged (our own messages never count)
-no bookmark yet = seeded at the first count: { cursor: the chat's lastReadMessageSortKey, ids: [] }
-             (no lastReadMessageSortKey → count 0, nothing stored)
+no bookmark yet = Beeper's unreadCount (no request, never capped, nothing stored)
 ```
-- **Per agent.** Optional `agent_name` argument on `list_unread`, `get_chat` and `read_chat` (default `"default"`). Each agent's bookmarks are its own; nothing moves another agent's.
+- **Opt-in, per agent.** Optional `agent_name` argument on `list_unread`, `get_chat` and `read_chat`, no default: without it (or empty) there are no agent fields, no bookmark reads or writes and no extra requests, and `list_unread` filters on Beeper's `unreadCount` / `isMarkedUnread` only. Each agent's bookmarks are its own; nothing moves another agent's.
 - **Ties.** WhatsApp keys are the server timestamp in seconds, so messages in the same second share a key and `after` is strictly greater-than. Bookmarking one cursor behind, plus the ids already read, keeps a same-second message from being skipped.
 - **Cursor safety.** Beeper answers a garbage cursor or another chat's cursor with HTTP 200 and empty or unrelated history. Bookmarks are stored under their chat, and only cursors Beeper issued for that chat are used. An empty `after` page has `newestCursor: null`; the bookmark is kept.
 - **Bounded count.** The `after` paging stops at 100 items; more sets `agent_unread_capped: true` (same meaning as v0.11.0: the count is a lower bound).
-- **First count.** It starts at Beeper's read marker; after that the human reading doesn't change it, and reactions don't count. A message the human read before the agent's first count of that chat is not counted. POC-proven live: 12/12 unread WhatsApp chats, 10/10 read chats on 5 networks, and past one page on WhatsApp, Telegram and LinkedIn.
-- **Cheap path.** In `list_unread`, a chat whose latest-message preview id is already in the bookmark's ids counts 0 with no request. In every count (`list_unread` and `get_chat`), a chat also counts 0 with no request when the bookmark's cursor equals the chat's `lastReadMessageSortKey` and its `unreadCount` is 0 (POC, live read-only: 0 false skips on 598 chats). Known limit: once Beeper's read marker has moved past the agent's bookmark (the human read the chat, or sent from the phone), each count of that chat costs a request until the agent `read_chat`s it.
+- **Before the first `read_chat`.** The count is Beeper's `unreadCount`, so it follows the human reading. There is no seeding from `lastReadMessageSortKey`; the pointer exists only once the agent has read the chat.
+- **Cheap path.** In `list_unread`, a chat whose latest-message preview id is already in the bookmark's ids counts 0 with no request. Every other bookmarked chat costs a request per count. Limit: Beeper's preview can lag behind the actual messages (seen in 2 of 100 live chats), so `list_unread` can count 0 while something newer exists; `get_chat` does not take this shortcut.
 - **Merged chats** use the merged chat's own cursor; Beeper does the mixing.
 - **Storage.** The bookmarks file replaces `agent-positions.json`; the v0.11.0 file is moved aside, not converted.
 
@@ -305,7 +304,7 @@ no bookmark yet = seeded at the first count: { cursor: the chat's lastReadMessag
 
 **Out of scope.** Reset or roll back a bookmark; any new tool; moving `poll_messages` / the webhook off their timestamp cursor (known bug: a reply stamped earlier than the cursor can be skipped, proven with a stub; next release, same per-chat cursor approach); hiding member chats from `list_inbox`; Telegram's 8 vs 20.
 
-**Modules.** 1 bookmark store + `agent_name` · 2 `get_chat` / `list_unread` count via the cursor (old sortKey position code deleted) · 3 `read_chat` sets the bookmark, `send_message` stops moving it · 4 docs, CHANGELOG, release v0.12.0 (MINOR: new optional argument and changed runtime behaviour: a send no longer marks the chat read for the agent).
+**Modules.** 1 bookmark store + `agent_name` · 2 `get_chat` / `list_unread` count via the cursor (old sortKey position code deleted) · 3 `read_chat` sets the bookmark, `send_message` stops moving it · 4 docs, CHANGELOG, release v0.12.0 (MINOR: new optional argument and changed runtime behaviour: a send no longer moves the agent's pointer, and agent read state is opt-in).
 
 Candidates discussed, not built:
 

@@ -761,12 +761,12 @@ const TOOLS = [
   },
   {
     name: 'get_chat',
-    description: 'Fetch metadata for one specific chat by ID. Returns the same Chat schema as list_inbox so the caller does not need to learn a second shape. Use this when you have a chat ID from a previous call (e.g. from list_inbox or search_messages) and need its current state — most often to check unread_count, last_message_at, or title before replying. Also carries agent_unread_count: your own unread count for this chat (messages from others, reactions excluded, since you, as agent_name, last read_chat\'d it; before your first read_chat, the first count starts at Beeper\'s read marker, and the human reading after that does not change it); agent_unread_capped:true means the count is a lower bound.',
+    description: 'Fetch metadata for one specific chat by ID. Returns the same Chat schema as list_inbox so the caller does not need to learn a second shape. Use this when you have a chat ID from a previous call (e.g. from list_inbox or search_messages) and need its current state — most often to check unread_count, last_message_at, or title before replying. unread_count is Beeper\'s own unread state. Opt-in: pass agent_name to also get agent_unread_count, counted from your own read pointer (messages from others, reactions excluded, since you last read_chat\'d it with that agent_name; the human reading does not change it); before your first such read_chat it shows Beeper\'s unread count. agent_unread_capped:true means the count is a lower bound.',
     inputSchema: {
       type: 'object',
       properties: {
         chat_id: { type: 'string', description: 'The chat ID to fetch (the `id` field from any Chat object returned by list_inbox or get_chat).' },
-        agent_name: { type: 'string', description: 'Optional (default "default"). Whose read state to use: each agent name has its own, and one agent reading never changes another\'s.' },
+        agent_name: { type: 'string', description: 'Optional, opt-in. Omit for Beeper\'s own unread state. Pass a name to use that agent\'s own read pointer, moved only by read_chat with the same name; before its first read_chat of a chat the count is Beeper\'s unread count. One agent reading never changes another\'s.' },
       },
       required: ['chat_id'],
       additionalProperties: false,
@@ -774,13 +774,13 @@ const TOOLS = [
   },
   {
     name: 'read_chat',
-    description: 'Fetch the most recent messages from one chat. Marks the chat read for your (agent_name\'s) agent_unread_count up to the newest message, even if limit is smaller than the unread count; pass limit >= agent_unread_count to see every unread message. Returns messages in chronological order (oldest to newest within the page) with normalized sender info, network, and chat_id propagated to every message. Use this to read context before replying, or to pull the last few messages of a conversation for the LLM to reason about.',
+    description: 'Fetch the most recent messages from one chat. If you pass agent_name (optional, opt-in), moves that agent\'s own read pointer up to the newest message, even if limit is smaller than the unread count; pass limit >= agent_unread_count to see every unread message. Without agent_name no pointer is touched. Returns messages in chronological order (oldest to newest within the page) with normalized sender info, network, and chat_id propagated to every message. Use this to read context before replying, or to pull the last few messages of a conversation for the LLM to reason about.',
     inputSchema: {
       type: 'object',
       properties: {
         chat_id: { type: 'string', description: 'The chat ID to read from (the `id` field from any Chat object).' },
         limit: { type: 'integer', description: 'Max messages to return (default 20)', default: 20, minimum: 1, maximum: 100 },
-        agent_name: { type: 'string', description: 'Optional (default "default"). Whose read state to use: each agent name has its own, and one agent reading never changes another\'s.' },
+        agent_name: { type: 'string', description: 'Optional, opt-in. Omit for Beeper\'s own unread state. Pass a name to use that agent\'s own read pointer, moved only by read_chat with the same name; before its first read_chat of a chat the count is Beeper\'s unread count. One agent reading never changes another\'s.' },
       },
       required: ['chat_id'],
       additionalProperties: false,
@@ -838,7 +838,7 @@ const TOOLS = [
   },
   {
     name: 'send_message',
-    description: 'Send a text message to a chat. The headline write operation. Use this to reply to a customer, send a notification, or initiate a conversation. The chat must already exist (use a chat_id from list_inbox / list_unread / search_messages / get_chat). Markdown is supported in the text. To reply specifically to one message rather than just adding to the conversation, pass reply_to_message_id. Returns the new message ID for downstream operations like react_to_message. Pass keep_unread:true to keep the chat showing unread in Beeper if it was unread before this send (a send otherwise marks the chat read); the exact unread divider cannot be restored (Beeper limitation). A send does not mark the chat read for agent_unread_count once you have read_chat\'d it: only read_chat does.',
+    description: 'Send a text message to a chat. The headline write operation. Use this to reply to a customer, send a notification, or initiate a conversation. The chat must already exist (use a chat_id from list_inbox / list_unread / search_messages / get_chat). Markdown is supported in the text. To reply specifically to one message rather than just adding to the conversation, pass reply_to_message_id. Returns the new message ID for downstream operations like react_to_message. Pass keep_unread:true to keep the chat showing unread in Beeper if it was unread before this send (a send otherwise marks the chat read); the exact unread divider cannot be restored (Beeper limitation). A send never moves an agent\'s own read pointer (agent_name): only read_chat does.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -868,12 +868,12 @@ const TOOLS = [
   },
   {
     name: 'list_unread',
-    description: 'List chats that have one or more unread messages. Same Chat schema as list_inbox, filtered to only chats where unread_count > 0 or marked_unread is true (manually flagged unread, e.g. via send_message keep_unread), or agent_unread_count > 0 (your own unread count, per agent_name — moved only by read_chat; shown on each result). A chat can be listed with agent_unread_count 0 (the human has not read it in Beeper, but you have), so filter on agent_unread_count > 0 for "needs my attention". Use this as the primary "what needs my attention right now?" tool — agents typically call this first to triage, then read_chat on each result to fetch the actual unread messages.',
+    description: 'List chats that have one or more unread messages. Same Chat schema as list_inbox, filtered to only chats where unread_count > 0 or marked_unread is true (manually flagged unread, e.g. via send_message keep_unread). Without agent_name that is Beeper\'s own unread state. Opt-in: with agent_name, each result also carries agent_unread_count (your own read pointer, moved only by read_chat; Beeper\'s unread count before your first read_chat of a chat), and chats with agent_unread_count > 0 are listed too. A chat can be listed with agent_unread_count 0 (the human has not read it in Beeper, but you have), so filter on agent_unread_count > 0 for "needs my attention". Use this as the primary "what needs my attention right now?" tool — agents typically call this first to triage, then read_chat on each result to fetch the actual unread messages.',
     inputSchema: {
       type: 'object',
       properties: {
         limit: { type: 'integer', description: 'Max chats to return (default 20)', default: 20, minimum: 1, maximum: 100 },
-        agent_name: { type: 'string', description: 'Optional (default "default"). Whose read state to use: each agent name has its own, and one agent reading never changes another\'s.' },
+        agent_name: { type: 'string', description: 'Optional, opt-in. Omit for Beeper\'s own unread state. Pass a name to use that agent\'s own read pointer, moved only by read_chat with the same name; before its first read_chat of a chat the count is Beeper\'s unread count. One agent reading never changes another\'s.' },
       },
       additionalProperties: false,
     },
@@ -992,8 +992,8 @@ async function pollMessages(args) {
 }
 
 // ─── agent bookmarks ──────────────────────────────────────────────
-// Each agent's own read state per chat, independent of the human's Beeper read
-// marker: { agent_name: { chat_id: { cursor, ids } } } — a Beeper-issued cursor
+// Opt-in (agent_name): each agent's own read pointer per chat, independent of the
+// human's Beeper read marker: { agent_name: { chat_id: { cursor, ids } } } — a Beeper-issued cursor
 // plus the message ids already read at/after it. Stored beside the sent-ledger.
 function bookmarksPath() {
   return path.join(path.dirname(ledgerPath()), 'agent-bookmarks.json');
@@ -1006,7 +1006,7 @@ function bookmarksLog(m) { process.stderr.write(`[beeperbox-mcp] agent-bookmarks
 
 // Caller-supplied, so bounded like client_tag.
 function agentKey(agentName) {
-  return String(agentName || 'default').slice(0, CLIENT_TAG_MAX);
+  return String(agentName).slice(0, CLIENT_TAG_MAX);
 }
 
 // Both levels are keyed by caller-supplied strings: null prototypes keep
@@ -1105,21 +1105,14 @@ async function fetchMessages(chatID, max, { reached, after } = {}) {
 const AGENT_UNREAD_MAX = 100;
 
 // Agent unread for one RAW chat: messages after the bookmark's cursor that are
-// not already read, not ours and not hidden (reactions). No bookmark yet: the
-// first count seeds one at Beeper's read marker (no marker: 0, nothing stored),
-// so the human reading afterwards changes nothing. No request (count 0) when the
-// bookmark sits at Beeper's read marker and Beeper counts nothing unread, or,
-// with `previewShortcut`, when the latest message is already read. Returns
-// { count, capped } or null on failure.
+// not already read, not ours and not hidden (reactions). No bookmark yet:
+// Beeper's own unreadCount, with no request and nothing stored. With
+// `previewShortcut`, no request (count 0) when the latest message is already
+// read. Returns { count, capped } or null on failure.
 async function agentUnreadFor(raw, agentName, { previewShortcut } = {}) {
-  let bookmark = getBookmark(agentName, raw.id);
-  if (!bookmark) {
-    if (!raw.lastReadMessageSortKey) return { count: 0, capped: false };
-    bookmark = { cursor: String(raw.lastReadMessageSortKey), ids: [] };
-    setBookmark(agentName, raw.id, bookmark);
-  }
+  const bookmark = getBookmark(agentName, raw.id);
+  if (!bookmark) return { count: raw.unreadCount || 0, capped: false };
   const read = new Set(bookmark.ids);
-  if (bookmark.cursor === String(raw.lastReadMessageSortKey) && raw.unreadCount === 0) return { count: 0, capped: false };
   if (previewShortcut && read.has(String(raw.preview?.id))) return { count: 0, capped: false };
   try {
     const { items, more } = await fetchMessages(raw.id, AGENT_UNREAD_MAX, { after: bookmark.cursor });
@@ -1132,9 +1125,10 @@ async function agentUnreadFor(raw, agentName, { previewShortcut } = {}) {
 }
 
 // Attach agent_unread_count (+ agent_unread_capped only when true) to a
-// normalized chat. Note-to-self is excluded; a failed count omits the field.
+// normalized chat. Only when agent_name is given; note-to-self is excluded; a
+// failed count omits the field.
 async function withAgentUnread(chat, raw, agentName, opts) {
-  if (chat.is_note_to_self) return chat;
+  if (!agentName || chat.is_note_to_self) return chat;
   const r = await agentUnreadFor(raw, agentName, opts);
   if (!r) return chat;
   chat.agent_unread_count = r.count;
@@ -1181,7 +1175,7 @@ async function callTool(name, args) {
       // Read up to the newest message, whatever the limit: bookmark one page
       // back (Beeper's own cursor) plus every id on that newest page, so a
       // same-second arrival is still after the cursor and not yet read.
-      if (first?.items.length && first.oldestCursor) {
+      if (args.agent_name && first?.items.length && first.oldestCursor) {
         setBookmark(args.agent_name, args.chat_id, { cursor: String(first.oldestCursor), ids: first.items.map((m) => String(m.id)) });
       }
       return applyEchoTags(msgs, Date.now());
@@ -1294,13 +1288,13 @@ async function callTool(name, args) {
         pending_message_id: pendingID,
         resolved: !!finalID,
         client_tag: args.client_tag || null,
-          // The addressed chat, not `chatID`: a merged chat's send returns a child.
         status: 'sent',
       };
       if (args.keep_unread === true) {
         let kept = false;
         if (wasUnread) {
           // Best-effort, once: the send already happened, so never throw/retry/resend.
+          // The addressed chat, not `chatID`: a merged chat's send returns a child.
           try {
             await beeperFetch(`/v1/chats/${encodeURIComponent(args.chat_id)}/unread`, { method: 'POST', body: {} });
             kept = true;

@@ -505,10 +505,10 @@ beeperbox exposes 12 semantic tools over Model Context Protocol on two interchan
 |---|---|---|---|
 | `list_accounts` | — | Array of accounts with `network` slug + `network_label` | Discover which platforms are reachable at session start |
 | `list_inbox` | — | Array of `Chat` | Triage: what's happening right now |
-| `list_unread` | — | Array of `Chat` (unread only) | "What needs my attention?" — primary inbox check. A chat can be listed with agent_unread_count 0 (the human has not read it in Beeper, but you have), so filter on agent_unread_count > 0 for "needs my attention". |
+| `list_unread` | — | Array of `Chat` (unread only) | "What needs my attention?" — primary inbox check. With the optional `agent_name`, a chat can be listed with agent_unread_count 0 (the human has not read it in Beeper, but you have), so filter on agent_unread_count > 0 for "needs my attention". |
 | `poll_messages` | — | `{cursor, messages: Message[], has_more}` | Watch loop: "what's new since I last looked?" — passive, restart-resumable, echo-guarded |
 | `get_chat` | `chat_id` | `Chat` | Refresh one chat's state before replying |
-| `read_chat` | `chat_id` | Array of `Message` (oldest first) | Pull conversation context for the LLM to reason about (marks the chat read for your (`agent_name`'s) `agent_unread_count` up to the newest message, even if `limit` is smaller than the unread count; pass `limit >= agent_unread_count` to see all of it) |
+| `read_chat` | `chat_id` | Array of `Message` (oldest first) | Pull conversation context for the LLM to reason about (with the optional `agent_name`, moves that agent's read pointer up to the newest message, even if `limit` is smaller than the unread count; pass `limit >= agent_unread_count` to see all of it) |
 | `search_messages` | `query` | Array of `Message` | Follow-up lookups, historical context, "what did X say about Y" |
 | `send_message` | `chat_id`, `text` | `{chat_id, message_id, pending_message_id, resolved, client_tag, status}` | The headline reply/notify tool (optional `client_tag` echo key; optional `keep_unread` re-flags a previously unread chat after the send). `message_id` is the resolved final bridge id when `resolved: true`, else the pending id |
 | `note_to_self` | `text` | same | Agent self-notes, debug output, scheduled reminders — auto-resolves to the Beeper-native Note to self chat (won't leak into per-platform saved-messages chats) |
@@ -537,11 +537,11 @@ Chat:
   last_message_at  ISO 8601 timestamp of the most recent activity
   unread_count     integer
   marked_unread    boolean (manually flagged unread; list_unread includes these)
-  agent_unread_count    integer (get_chat / list_unread only): YOUR unread count, per agent_name (optional argument of
-                        list_unread / get_chat / read_chat, default "default"), independent of the human's Beeper read state.
-                        Only read_chat moves it (to the newest message, regardless of limit); send_message, poll_messages,
-                        webhook and list_* never do. Before your first read_chat of a chat, the first count starts at Beeper's read
-                        marker; after that the human reading doesn't change it; reactions don't count.
+  agent_unread_count    integer (get_chat / list_unread, only when you pass agent_name): YOUR unread count, independent of the
+                        human's Beeper read state. Opt-in: agent_name is an optional argument of list_unread / get_chat / read_chat.
+                        Only read_chat with agent_name moves it (to the newest message, regardless of limit); send_message,
+                        poll_messages, webhook and list_* never do. Before your first read_chat of a chat it is Beeper's
+                        unread_count. Reactions don't count.
                         One bookmark per agent and chat in agent-bookmarks.json beside sent-ledger.json.
   agent_unread_capped   true only when agent_unread_count is a lower bound (more than 100 messages since your bookmark)
 

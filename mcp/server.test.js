@@ -1558,7 +1558,7 @@ test('list_unread includes a chat with unreadCount 0 but isMarkedUnread, exclude
   } finally { global.fetch = REAL_FETCH; S._resetAccountCache(); }
 });
 
-// ── agent unread count (PRD §11.1 module 2): after the bookmark ───
+// ── agent unread count (PRD §11.1): opt-in, after the bookmark ───
 // Models Beeper's per-chat cursor: history is oldest-first per chat, a cursor is
 // an item's key, `after` is strictly greater-than, pages are 20, newest first
 // within a page, and an empty page has no newestCursor. Records "METHOD path".
@@ -1596,58 +1596,66 @@ function stubAgent({ chats = [], history = {} }) {
 const item = (key, o = {}) => ({ id: `m${key}`, key, chatID: 'c1', isSender: false, text: 't', type: 'TEXT', timestamp: T0, ...o });
 const items = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => item(from + i));
 const chatRaw = (o = {}) => ({ id: 'c1', title: 'one', accountID: 'matrix', unreadCount: 0, ...o });
-const count = async (args) => (await S.callTool('get_chat', { chat_id: 'c1', ...args })).agent_unread_count;
+const count = async (args) => (await S.callTool('get_chat', { chat_id: 'c1', agent_name: 'a', ...args })).agent_unread_count;
+const unread = (args) => S.callTool('list_unread', { agent_name: 'a', ...args });
+const msgCalls = (calls) => calls.filter((k) => k.includes('/messages'));
 const afterCalls = (calls) => calls.filter((k) => k.includes('direction=after'));
 
-// No bookmark: the first count seeds one at Beeper's read marker.
-test('agent seed: the human reading after the first count leaves the agent count unchanged', () => withLedger(async () => {
-  const chat = chatRaw({ unreadCount: 2, lastReadMessageSortKey: '1' });
-  stubAgent({ chats: [chat], history: { c1: items(1, 3) } });
-  assert.equal(await count(), 2);
-  Object.assign(chat, { unreadCount: 0, lastReadMessageSortKey: '3' });
-  assert.equal(await count(), 2);
-  assert.equal((await S.callTool('list_unread', {}))[0].agent_unread_count, 2);
-}));
+// Opt-in: no agent_name means Beeper's own unread state and nothing else.
+for (const [what, name] of [['absent', {}], ['an empty string', { agent_name: '' }]]) {
+  test(`opt-in: agent_name ${what} -> no agent fields, no /messages request, no bookmark`, () => withLedger(async () => {
+    const chats = [chatRaw({ unreadCount: 2, lastReadMessageSortKey: '1' }), chatRaw({ id: 'c2', lastReadMessageSortKey: '1' })];
+    const calls = stubAgent({ chats, history: { c1: items(1, 3), c2: items(1, 3) } });
+    S.setBookmark('default', 'c2', { cursor: '1', ids: ['m1'] });
+    const file = fs.readFileSync(bmFile(), 'utf8');
+    const out = await S.callTool('list_unread', name);
+    const one = await S.callTool('get_chat', { chat_id: 'c1', ...name });
+    assert.deepEqual(out.map((c) => c.id), ['c1']);
+    assert.ok(!('agent_unread_count' in out[0]) && !('agent_unread_count' in one));
+    assert.equal(msgCalls(calls).length, 0);
+    assert.equal(fs.readFileSync(bmFile(), 'utf8'), file);
+  }));
 
-test('agent seed: counts incoming after the read marker, not reactions or our own sends', () => withLedger(async () => {
-  const history = { c1: [item(1), item(2), item(3), item(4), item(5, { isHidden: true, text: undefined }), item(6, { isSender: true }), item(7)] };
-  stubAgent({ chats: [chatRaw({ unreadCount: 1, lastReadMessageSortKey: '2' })], history });
-  assert.equal(await count(), 3); // m3, m4, m7
-  assert.deepEqual(S.getBookmark('default', 'c1'), { cursor: '2', ids: [] });
-}));
+  test(`opt-in: read_chat with agent_name ${what} writes no bookmark`, () => withLedger(async () => {
+    stubAgent({ chats: [chatRaw()], history: { c1: items(1, 3) } });
+    assert.equal((await S.callTool('read_chat', { chat_id: 'c1', ...name })).length, 3);
+    assert.ok(!fs.existsSync(bmFile()));
+  }));
+}
 
-test('agent seed: no lastReadMessageSortKey (missing or empty) -> 0, no request, nothing stored', () => withLedger(async () => {
-  for (const marker of [undefined, '']) {
-    const calls = stubAgent({ chats: [chatRaw({ unreadCount: 4, lastReadMessageSortKey: marker })], history: { c1: items(1, 9) } });
-    assert.equal(await count(), 0);
-    assert.ok(!calls.some((k) => k.includes('/messages')));
+test('no bookmark: the count is Beeper\'s unreadCount, never capped, with no request and nothing stored', () => withLedger(async () => {
+  for (const [unreadCount, lastReadMessageSortKey] of [[4, '1'], [500, '1'], [4, undefined], [0, '1']]) {
+    const chat = chatRaw({ unreadCount, lastReadMessageSortKey });
+    const calls = stubAgent({ chats: [chat], history: { c1: items(1, 9) } });
+    const one = await S.callTool('get_chat', { chat_id: 'c1', agent_name: 'a' });
+    assert.equal(one.agent_unread_count, unreadCount);
+    assert.ok(!('agent_unread_capped' in one));
+    assert.equal((await unread()).length, unreadCount ? 1 : 0);
+    assert.equal(msgCalls(calls).length, 0);
     assert.ok(!fs.existsSync(bmFile()));
   }
 }));
 
-test('agent seed: each agent_name seeds at the marker of its own first count', () => withLedger(async () => {
-  const chat = chatRaw({ unreadCount: 9, lastReadMessageSortKey: '2' });
-  stubAgent({ chats: [chat], history: { c1: items(1, 5) } });
-  assert.equal(await count({ agent_name: 'a' }), 3);
-  chat.lastReadMessageSortKey = '4';
-  assert.equal(await count({ agent_name: 'b' }), 1);
-  assert.equal(await count({ agent_name: 'a' }), 3);
+test('no bookmark: the count follows Beeper\'s unreadCount when the human reads', () => withLedger(async () => {
+  const chat = chatRaw({ unreadCount: 2, lastReadMessageSortKey: '1' });
+  stubAgent({ chats: [chat], history: { c1: items(1, 3) } });
+  assert.equal(await count(), 2);
+  Object.assign(chat, { unreadCount: 0, lastReadMessageSortKey: '3' });
+  assert.equal(await count(), 0);
 }));
 
-test('agent seed: more than one page after the read marker is paged, up to the cap', () => withLedger(async () => {
-  for (const [chats, n, want, capped] of [['a', 46, 45, undefined], ['b', 151, 100, true]]) {
-    stubAgent({ chats: [chatRaw({ unreadCount: 8, lastReadMessageSortKey: '1' })], history: { c1: items(1, n) } });
-    const c = await S.callTool('get_chat', { chat_id: 'c1', agent_name: chats });
-    assert.equal(c.agent_unread_count, want);
-    assert.equal(c.agent_unread_capped, capped);
-  }
+test('a bookmark at Beeper\'s read marker with unreadCount 0 is still fetched and counted', () => withLedger(async () => {
+  const calls = stubAgent({ chats: [chatRaw({ lastReadMessageSortKey: '3' })], history: { c1: items(1, 4) } });
+  S.setBookmark('a', 'c1', { cursor: '3', ids: ['m3'] });
+  assert.equal(await count(), 1);
+  assert.equal(afterCalls(calls).length, 1);
 }));
 
 test('agent unread: counts after the cursor, not the ids already read, our own sends or reactions', () => withLedger(async () => {
   const history = { c1: [item(1), item(2), item(3), item(4, { isSender: true }), item(5, { isHidden: true, text: undefined }), item(6)] };
   stubAgent({ chats: [chatRaw({ unreadCount: 9 })], history });
-  S.setBookmark('default', 'c1', { cursor: '1', ids: ['m1', 'm2'] });
-  const c = await S.callTool('get_chat', { chat_id: 'c1' });
+  S.setBookmark('a', 'c1', { cursor: '1', ids: ['m1', 'm2'] });
+  const c = await S.callTool('get_chat', { chat_id: 'c1', agent_name: 'a' });
   assert.equal(c.agent_unread_count, 2); // m3, m6
   assert.ok(!('agent_unread_capped' in c));
 }));
@@ -1655,7 +1663,7 @@ test('agent unread: counts after the cursor, not the ids already read, our own s
 test('agent unread: a message sharing the newest read key, arriving later, is still counted', () => withLedger(async () => {
   const history = { c1: [item(1), item(2)] };
   stubAgent({ chats: [chatRaw()], history });
-  S.setBookmark('default', 'c1', { cursor: '1', ids: ['m1', 'm2'] });
+  S.setBookmark('a', 'c1', { cursor: '1', ids: ['m1', 'm2'] });
   assert.equal(await count(), 0);
   history.c1.push(item(2, { id: 'tie' }));
   assert.equal(await count(), 1);
@@ -1673,16 +1681,16 @@ test('agent unread: two agent_names are independent', () => withLedger(async () 
 
 test('agent unread: an empty after-page counts 0 and keeps the bookmark', () => withLedger(async () => {
   stubAgent({ chats: [chatRaw({ unreadCount: 2 })], history: { c1: [item(1)] } });
-  S.setBookmark('default', 'c1', { cursor: '1', ids: ['m1'] });
+  S.setBookmark('a', 'c1', { cursor: '1', ids: ['m1'] });
   assert.equal(await count(), 0);
-  assert.deepEqual(S.getBookmark('default', 'c1'), { cursor: '1', ids: ['m1'] });
+  assert.deepEqual(S.getBookmark('a', 'c1'), { cursor: '1', ids: ['m1'] });
 }));
 
 for (const [n, want, capped, requests] of [[45, 45, false, 3], [100, 100, false, 5], [150, 100, true, 5]]) {
   test(`agent unread: ${n} messages after the cursor -> ${want}, capped ${capped}, ${requests} requests`, () => withLedger(async () => {
     const calls = stubAgent({ chats: [chatRaw()], history: { c1: items(0, n) } });
-    S.setBookmark('default', 'c1', { cursor: '0', ids: ['m0'] });
-    const c = await S.callTool('get_chat', { chat_id: 'c1' });
+    S.setBookmark('a', 'c1', { cursor: '0', ids: ['m0'] });
+    const c = await S.callTool('get_chat', { chat_id: 'c1', agent_name: 'a' });
     assert.equal(c.agent_unread_count, want);
     assert.equal(c.agent_unread_capped, capped ? true : undefined);
     assert.equal(afterCalls(calls).length, requests);
@@ -1691,78 +1699,44 @@ for (const [n, want, capped, requests] of [[45, 45, false, 3], [100, 100, false,
 
 test('list_unread: a chat whose preview id is already read counts 0 with no /messages request', () => withLedger(async () => {
   const calls = stubAgent({ chats: [chatRaw({ unreadCount: 1, preview: { id: 'm2' } })], history: { c1: items(1, 2) } });
-  S.setBookmark('default', 'c1', { cursor: '1', ids: ['m1', 'm2'] });
-  const out = await S.callTool('list_unread', {});
+  S.setBookmark('a', 'c1', { cursor: '1', ids: ['m1', 'm2'] });
+  const out = await unread();
   assert.equal(out[0].agent_unread_count, 0);
   assert.ok(!calls.some((k) => k.includes('/messages')));
   await count(); // get_chat has no cheap path
   assert.equal(afterCalls(calls).length, 1);
 }));
 
-// ── cheap path: bookmark at Beeper's marker + unreadCount 0 ───────
-const msgCalls = (calls) => calls.filter((k) => k.includes('/messages'));
-
-test('list_unread: seeded, fully-read chats cost no /messages request, on the seeding call or later', () => withLedger(async () => {
-  const chats = ['c1', 'c2', 'c3'].map((id) => chatRaw({ id, lastReadMessageSortKey: '3', preview: { id: 'm3' } }));
-  const calls = stubAgent({ chats, history: { c1: items(1, 3), c2: items(1, 3), c3: items(1, 3) } });
-  assert.deepEqual(await S.callTool('list_unread', {}), []);
-  assert.equal(msgCalls(calls).length, 0, 'seeding call');
-  assert.deepEqual(S.getBookmark('default', 'c2'), { cursor: '3', ids: [] });
-  assert.deepEqual(await S.callTool('list_unread', {}), []);
-  assert.equal(await count(), 0);
-  assert.equal(msgCalls(calls).length, 0, 'later calls');
-}));
-
-test('agent seed: a marker moved past the bookmark (human read) is fetched and counted', () => withLedger(async () => {
-  const chat = chatRaw({ lastReadMessageSortKey: '1' });
-  const history = { c1: [item(1)] };
-  const calls = stubAgent({ chats: [chat], history });
-  assert.equal(await count(), 0);
-  history.c1.push(item(2), item(3));
-  chat.lastReadMessageSortKey = '3';
-  assert.equal(await count(), 2);
-  assert.equal((await S.callTool('list_unread', {}))[0].agent_unread_count, 2);
-  assert.equal(afterCalls(calls).length, 2);
-}));
-
-test('agent seed: unreadCount > 0 with the marker at the bookmark is fetched and counted, reactions excluded', () => withLedger(async () => {
-  const history = { c1: [item(1), item(2), item(3, { isHidden: true, text: undefined })] };
-  const calls = stubAgent({ chats: [chatRaw({ unreadCount: 1, lastReadMessageSortKey: '1' })], history });
-  assert.equal(await count(), 1);
-  assert.equal((await S.callTool('list_unread', {}))[0].agent_unread_count, 1);
-  assert.equal(afterCalls(calls).length, 2);
-}));
-
 test('agent unread: a read_chat bookmark keeps its request count (get_chat fetches, preview shortcut skips)', () => withLedger(async () => {
   const chat = chatRaw({ lastReadMessageSortKey: '30', preview: { id: 'm30' } });
   const calls = stubAgent({ chats: [chat], history: { c1: items(1, 30) } });
-  await S.callTool('read_chat', { chat_id: 'c1' });
+  await S.callTool('read_chat', { chat_id: 'c1', agent_name: 'a' });
   calls.length = 0;
   assert.equal(await count(), 0);
   assert.equal(msgCalls(calls).length, 1);
   calls.length = 0;
-  await S.callTool('list_unread', {});
+  await unread();
   assert.equal(msgCalls(calls).length, 0);
 }));
 
 test('agent unread: note-to-self gets no agent fields', () => withLedger(async () => {
   stubAgent({ chats: [chatRaw({ participants: { total: 1, items: [{ isSelf: true }] } })], history: { c1: items(1, 3) } });
-  assert.ok(!('agent_unread_count' in await S.callTool('get_chat', { chat_id: 'c1' })));
+  assert.ok(!('agent_unread_count' in await S.callTool('get_chat', { chat_id: 'c1', agent_name: 'a' })));
 }));
 
 test('agent unread: a failed messages fetch omits the field and never throws', () => withLedger(async () => {
   stubAgent({ chats: [chatRaw()], history: {} });
-  S.setBookmark('default', 'c1', { cursor: '1', ids: [] });
+  S.setBookmark('a', 'c1', { cursor: '1', ids: [] });
   const f = global.fetch;
   global.fetch = async (url, init) => /\/messages\?/.test(String(url)) ? { ok: false, status: 500, text: async () => 'x' } : f(url, init);
-  assert.ok(!('agent_unread_count' in await S.callTool('get_chat', { chat_id: 'c1' })));
+  assert.ok(!('agent_unread_count' in await S.callTool('get_chat', { chat_id: 'c1', agent_name: 'a' })));
 }));
 
 test('list_unread includes a Beeper-read chat that is agent-unread, with the count; excludes read+caught-up', () => withLedger(async () => {
   stubAgent({ chats: [chatRaw(), chatRaw({ id: 'c2' })], history: { c1: items(1, 3), c2: items(1, 3) } });
-  S.setBookmark('default', 'c1', { cursor: '1', ids: ['m1'] });
-  S.setBookmark('default', 'c2', { cursor: '1', ids: ['m1', 'm2', 'm3'] });
-  const out = await S.callTool('list_unread', {});
+  S.setBookmark('a', 'c1', { cursor: '1', ids: ['m1'] });
+  S.setBookmark('a', 'c2', { cursor: '1', ids: ['m1', 'm2', 'm3'] });
+  const out = await unread();
   assert.deepEqual(out.map((c) => c.id), ['c1']);
   assert.equal(out[0].agent_unread_count, 2);
   assert.equal(out[0].unread_count, 0);
@@ -1790,9 +1764,9 @@ test('list envelope unwrap: {messages:[...]} (no items) reaches read_chat and th
     if (/\/v1\/chats\/c1$/.test(u)) return ok(c);
     return ok({ items: [c] });
   };
-  S.setBookmark('default', 'c1', { cursor: '10', ids: [] });
-  assert.equal((await S.callTool('list_unread', {}))[0].agent_unread_count, 2);
-  assert.equal((await S.callTool('read_chat', { chat_id: 'c1' })).length, 2);
+  S.setBookmark('a', 'c1', { cursor: '10', ids: [] });
+  assert.equal((await unread())[0].agent_unread_count, 2);
+  assert.equal((await S.callTool('read_chat', { chat_id: 'c1', agent_name: 'a' })).length, 2);
 }));
 
 test('list_inbox does not carry agent_unread_count', () => withLedger(async () => {
@@ -1914,9 +1888,8 @@ test('bookmark store: lives beside the sent-ledger, survives a restart, one entr
   assert.equal(S.getBookmark('nobody', 'c1'), undefined);
 }));
 
-test('bookmark store: agent_name defaults to "default" and is length-bounded like client_tag', () => withLedger(async () => {
-  S.setBookmark(undefined, 'c1', { cursor: 'k', ids: [] });
-  assert.equal(S.getBookmark('default', 'c1').cursor, 'k');
+test('bookmark store: agent_name is length-bounded like client_tag', () => withLedger(async () => {
+  S.setBookmark('default', 'c1', { cursor: 'k', ids: [] });
   S.setBookmark('x'.repeat(1000), 'c1', { cursor: 'long', ids: [] });
   assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(bmFile(), 'utf8'))).map((k) => k.length).sort((a, b) => a - b), [7, 256]);
 }));
@@ -1957,13 +1930,13 @@ test('bookmark store: list_unread, get_chat and read_chat take an optional agent
 });
 
 // ── agent bookmarks (PRD §11.1 module 3): read_chat sets, send does not ──
-const read = (args) => S.callTool('read_chat', { chat_id: 'c1', ...args });
+const read = (args) => S.callTool('read_chat', { chat_id: 'c1', agent_name: 'a', ...args });
 
 test('read_chat bookmark: newest page\'s oldestCursor + every id on it, whatever the limit; count then 0, a new message 1', () => withLedger(async () => {
   const history = { c1: items(1, 45) };
   stubAgent({ chats: [chatRaw({ unreadCount: 30 })], history });
   assert.equal((await read({ limit: 5 })).length, 5);
-  const b = S.getBookmark('default', 'c1');
+  const b = S.getBookmark('a', 'c1');
   assert.equal(b.cursor, '26');
   assert.deepEqual([...b.ids].sort(), items(26, 45).map((m) => m.id).sort());
   assert.equal(await count(), 0);
@@ -1974,8 +1947,8 @@ test('read_chat bookmark: newest page\'s oldestCursor + every id on it, whatever
 test('read_chat bookmark: a limit spanning pages still bookmarks the newest page', () => withLedger(async () => {
   stubAgent({ chats: [chatRaw()], history: { c1: items(1, 45) } });
   assert.equal((await read({ limit: 40 })).length, 40);
-  assert.equal(S.getBookmark('default', 'c1').cursor, '26');
-  assert.equal(S.getBookmark('default', 'c1').ids.length, 20);
+  assert.equal(S.getBookmark('a', 'c1').cursor, '26');
+  assert.equal(S.getBookmark('a', 'c1').ids.length, 20);
   assert.equal(await count(), 0);
 }));
 
@@ -1987,19 +1960,22 @@ test('read_chat bookmark: a same-second message arriving after the read is count
   assert.equal(await count(), 1);
 }));
 
-test('read_chat bookmark: written for that agent_name only', () => withLedger(async () => {
-  stubAgent({ chats: [chatRaw({ unreadCount: 3, lastReadMessageSortKey: '0' })], history: { c1: items(1, 3) } });
+test('read_chat bookmark: written for that agent_name only; a new message then counts 1 for it', () => withLedger(async () => {
+  const history = { c1: items(1, 3) };
+  stubAgent({ chats: [chatRaw({ unreadCount: 7, lastReadMessageSortKey: '0' })], history });
   await read({ agent_name: 'a' });
   assert.equal(await count({ agent_name: 'a' }), 0);
-  assert.equal(await count({ agent_name: 'b' }), 3);
-  assert.equal(S.getBookmark('default', 'c1'), undefined);
+  assert.equal(await count({ agent_name: 'b' }), 7);
+  history.c1.push(item(4));
+  assert.equal(await count({ agent_name: 'a' }), 1);
+  assert.equal(S.getBookmark('b', 'c1'), undefined);
 }));
 
 test('read_chat bookmark: an empty first page leaves the bookmark', () => withLedger(async () => {
   stubAgent({ chats: [chatRaw()], history: {} });
-  S.setBookmark('default', 'c1', { cursor: '7', ids: ['m7'] });
+  S.setBookmark('a', 'c1', { cursor: '7', ids: ['m7'] });
   assert.deepEqual(await read(), []);
-  assert.deepEqual(S.getBookmark('default', 'c1'), { cursor: '7', ids: ['m7'] });
+  assert.deepEqual(S.getBookmark('a', 'c1'), { cursor: '7', ids: ['m7'] });
 }));
 
 test('send_message leaves the bookmark and the agent count unchanged; no extra chat GET', () => withLedger(async () => {
@@ -2007,10 +1983,10 @@ test('send_message leaves the bookmark and the agent count unchanged; no extra c
   const calls = stubAgent({ chats: [chatRaw({ unreadCount: 3 })], history });
   await read();
   history.c1.push(item(4), item(5, { isSender: true })); // one inbound, then ours
-  const before = S.getBookmark('default', 'c1');
+  const before = S.getBookmark('a', 'c1');
   calls.length = 0;
   await S.callTool('send_message', { chat_id: 'c1', text: 'hi' });
   assert.ok(!calls.includes('GET /v1/chats/c1'));
-  assert.deepEqual(S.getBookmark('default', 'c1'), before);
+  assert.deepEqual(S.getBookmark('a', 'c1'), before);
   assert.equal(await count(), 1);
 }));
