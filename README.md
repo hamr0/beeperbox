@@ -95,7 +95,7 @@ curl -X POST http://localhost:23375 -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
-For stdio from the container, use `docker exec -i beeperbox node /opt/mcp/server.js --stdio`. It works with Claude Code, Cursor, Cline, Continue, [bareagent](https://github.com/hamr0/bareagent) or any other MCP client.
+For stdio from the container, use `docker exec -i -e XDG_CONFIG_HOME=/root/.config/beeperbox-stdio beeperbox node /opt/mcp/server.js --stdio`. It works with Claude Code, Cursor, Cline, Continue, [bareagent](https://github.com/hamr0/bareagent) or any other MCP client.
 
 ## The MCP
 
@@ -105,8 +105,8 @@ This is not a thin proxy over Beeper's API. It is 12 verbs built for an LLM to u
 |---|---|---|
 | **read** | `list_accounts` | connected networks, with connection `status` |
 | | `list_inbox` | most recently active chats, with unread counts |
-| | `list_unread` | only chats with `unread_count > 0`, `marked_unread`, or the agent's own `agent_unread_count > 0` |
-| | `get_chat` | one chat's metadata, incl. the agent's own `agent_unread_count` |
+| | `list_unread` | only chats with `unread_count > 0` or `marked_unread`; with the optional `agent_name`, also those with that agent's own `agent_unread_count > 0` |
+| | `get_chat` | one chat's metadata; with the optional `agent_name`, also that agent's own `agent_unread_count` |
 | | `read_chat` | a chat's recent messages, oldest first |
 | | `search_messages` | full-text search across every chat |
 | | `download_asset` | an attachment's bytes (base64), by `src_url` or `chat_id` + `message_id` |
@@ -114,7 +114,7 @@ This is not a thin proxy over Beeper's API. It is 12 verbs built for an LLM to u
 | | `note_to_self` | the agent's private command channel, hidden from inbox views |
 | | `react_to_message` | an emoji reaction, visible on every network |
 | | `archive_chat` | marks a chat done (Beeper has no mark-as-read) |
-| **watch** | `poll_messages` | new messages since a cursor; restart-safe, no side effects, reports `gaps` |
+| **watch** | `poll_messages` | new messages since a cursor; restart-safe, marks nothing read in Beeper, reports `gaps`; with the optional `agent_name`, from that agent's own read pointer |
 | **push** | webhook *(opt-in, experimental)* | beeperbox POSTs to you when messages arrive, so you don't have to poll |
 
 Each message has a `source` field: `"api"` for messages beeperbox sent, `"external"` for everything else. An agent that both sends and watches a chat can use it to skip its own messages.
