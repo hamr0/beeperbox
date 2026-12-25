@@ -600,7 +600,7 @@ function ledgerPath() {
   return path.join(configHome, 'beeperbox', 'sent-ledger.json');
 }
 
-let ledger = null; // lazily loaded array of { chat_id, sent_ids[], resolved, text_hash, client_tag, ts }
+let ledger = null; // lazily loaded array of { chat_id, addressed_chat_id?, sent_ids[], resolved, text_hash, client_tag, ts }
 
 function textHash(text) {
   return crypto.createHash('sha256')
@@ -634,7 +634,7 @@ function persistLedger() {
   }
 }
 
-function recordSent({ chat_id, sent_id, text, client_tag }) {
+function recordSent({ chat_id, addressed_chat_id, sent_id, text, client_tag }) {
   loadLedger();
   const entry = {
     chat_id,
@@ -647,6 +647,8 @@ function recordSent({ chat_id, sent_id, text, client_tag }) {
     client_tag: client_tag ? String(client_tag).slice(0, CLIENT_TAG_MAX) : null,
     ts: Date.now(),
   };
+  // Merged chat: the send returns a child id, a read-back may carry either.
+  if (addressed_chat_id && addressed_chat_id !== chat_id) entry.addressed_chat_id = addressed_chat_id;
   ledger.push(entry);
   if (ledger.length > LEDGER_MAX) ledger = ledger.slice(-LEDGER_MAX);
   persistLedger();
@@ -693,6 +695,11 @@ async function resolveSentId(chatID, pendingMessageID) {
   return null;
 }
 
+// True when a ledger entry was sent to this chat, under either of its ids.
+function entryInChat(e, chatID) {
+  return e.chat_id === chatID || (!!e.addressed_chat_id && e.addressed_chat_id === chatID);
+}
+
 // Pure: decide api-vs-external origin + echoed client_tag for one message
 // given the ledger entries and a `now`. Exact id match first (high
 // confidence); content fallback only for our own recent same-chat sends.
@@ -703,7 +710,7 @@ function matchSentMessage(msg, entries, now) {
   //    read-back matches whether or not Beeper swapped the id on ack. Tolerates
   //    the legacy single-`sent_id` entry shape for ledgers written pre-upgrade.
   for (const e of entries) {
-    if (e.chat_id !== msg.chat_id) continue;
+    if (!entryInChat(e, msg.chat_id)) continue;
     const ids = e.sent_ids || (e.sent_id ? [e.sent_id] : []);
     for (const id of ids) {
       if (id && String(id) === mid) return { source: 'api', client_tag: e.client_tag || null };
@@ -717,7 +724,7 @@ function matchSentMessage(msg, entries, now) {
   if (msg.is_self) {
     const h = textHash(msg.text);
     for (const e of entries) {
-      if (e.chat_id !== msg.chat_id) continue;
+      if (!entryInChat(e, msg.chat_id)) continue;
       if (e.resolved === true) continue;
       if (e.text_hash === h && (now - e.ts) <= LEDGER_TEXT_WINDOW_MS) {
         return { source: 'api', client_tag: e.client_tag || null };
@@ -1276,7 +1283,7 @@ async function callTool(name, args) {
       const pendingID = String(sent?.pendingMessageID || '');
       // Echo-guard: record so a poll_messages loop can skip the bot's own
       // reply (source:'api') instead of treating it as a new inbound message.
-      const entry = recordSent({ chat_id: chatID, sent_id: pendingID, text: args.text, client_tag: args.client_tag });
+      const entry = recordSent({ chat_id: chatID, addressed_chat_id: args.chat_id, sent_id: pendingID, text: args.text, client_tag: args.client_tag });
       // Resolve the pending id to the final bridge id so the guard matches the
       // read-back by exact id, not fragile text. Best-effort — null on timeout.
       const finalID = await resolveSentId(chatID, pendingID);
@@ -1287,6 +1294,7 @@ async function callTool(name, args) {
         pending_message_id: pendingID,
         resolved: !!finalID,
         client_tag: args.client_tag || null,
+          // The addressed chat, not `chatID`: a merged chat's send returns a child.
         status: 'sent',
       };
       if (args.keep_unread === true) {
@@ -1294,7 +1302,7 @@ async function callTool(name, args) {
         if (wasUnread) {
           // Best-effort, once: the send already happened, so never throw/retry/resend.
           try {
-            await beeperFetch(`/v1/chats/${encodeURIComponent(chatID)}/unread`, { method: 'POST', body: {} });
+            await beeperFetch(`/v1/chats/${encodeURIComponent(args.chat_id)}/unread`, { method: 'POST', body: {} });
             kept = true;
           } catch (e) {
             keepWarning = `could not re-flag chat unread: ${e.message}`;

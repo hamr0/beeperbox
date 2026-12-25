@@ -1412,7 +1412,7 @@ test('webhook waiting: non-network errors (HTTP status, malformed cursor) keep l
 
 // ── send_message keep_unread (#48) + Chat.marked_unread ───────────
 // Records every Beeper call as "METHOD path" so ordering/absence is assertable.
-function stubKeepUnread({ chat, getFails = false, unreadFails = false }) {
+function stubKeepUnread({ chat, getFails = false, unreadFails = false, sendChatID = 'c1' }) {
   const calls = [];
   global.fetch = async (url, init = {}) => {
     const u = String(url).replace(/^https?:\/\/[^/]+/, '');
@@ -1420,7 +1420,7 @@ function stubKeepUnread({ chat, getFails = false, unreadFails = false }) {
     calls.push({ key: `${method} ${u}`, body: init.body });
     const ok = (body) => ({ ok: true, status: 200, text: async () => JSON.stringify(body) });
     if (u.includes('/v1/accounts')) return ok([acct('matrix', 'Beeper')]);
-    if (method === 'POST' && u.endsWith('/messages')) return ok({ chatID: 'c1', pendingMessageID: 'p1' });
+    if (method === 'POST' && u.endsWith('/messages')) return ok({ chatID: sendChatID, pendingMessageID: 'p1' });
     if (method === 'GET' && u.endsWith('/messages/p1')) return ok({ id: 'final1', sortKey: '100' });
     if (method === 'POST' && u.endsWith('/unread')) {
       return unreadFails ? { ok: false, status: 500, text: async () => 'boom' } : ok({});
@@ -1459,6 +1459,47 @@ test('send_message keep_unread:true on an unread chat: GET, send, POST /unread {
   assert.equal(calls[calls.length - 1].body, '{}');
   assert.equal(r.kept_unread, true);
   assert.ok(!('keep_unread_warning' in r));
+}));
+
+// A merged chat's send returns a child chat id; the caller's chat is the one to flag.
+test('send_message keep_unread:true on a merged chat flags the addressed chat, not the returned child', () => withLedger(async () => {
+  const calls = stubKeepUnread({ chat: { id: 'c1', unreadCount: 2 }, sendChatID: 'child' });
+  const r = await S.callTool('send_message', { chat_id: 'c1', text: 'hi', keep_unread: true });
+  assert.deepEqual(keys(calls).filter((x) => x.endsWith('/unread')), ['POST C/unread']);
+  assert.equal(keys(calls)[0], 'GET C');
+  assert.equal(r.kept_unread, true);
+}));
+
+// Echo-guard on a merged chat: the read-back may carry the parent or the child id.
+const readBack = (chat_id, id = 'final1', text = 'hi') =>
+  S.matchSentMessage({ id, chat_id, text, is_self: true }, S.loadLedger(), Date.now());
+
+test('echo-guard merged chat: a send reads back as api under the addressed parent AND the returned child', () => withLedger(async () => {
+  stubKeepUnread({ chat: { id: 'c1' }, sendChatID: 'child' });
+  const r = await S.callTool('send_message', { chat_id: 'c1', text: 'hi', client_tag: 't' });
+  assert.equal(r.chat_id, 'child');
+  S._resetLedger(); // read from disk: the addressed id must be persisted
+  assert.deepEqual(readBack('c1'), { source: 'api', client_tag: 't' });
+  assert.deepEqual(readBack('child'), { source: 'api', client_tag: 't' });
+  assert.equal(readBack('third').source, 'external');
+}));
+
+test('echo-guard merged chat: the unresolved text fallback matches under parent and child, not a third chat', () => withLedger(async () => {
+  S.recordSent({ chat_id: 'child', addressed_chat_id: 'c1', sent_id: 'p1', text: 'hi', client_tag: 't' });
+  assert.deepEqual(readBack('c1', 'swapped'), { source: 'api', client_tag: 't' });
+  assert.equal(readBack('child', 'swapped').source, 'api');
+  assert.equal(readBack('third', 'swapped').source, 'external');
+}));
+
+test('echo-guard: an ordinary send stores no addressed_chat_id; a legacy entry matches only its own chat', () => withLedger(async () => {
+  stubKeepUnread({ chat: { id: 'c1' } });
+  await S.callTool('send_message', { chat_id: 'c1', text: 'hi' });
+  assert.ok(!('addressed_chat_id' in S.loadLedger()[0]));
+  assert.equal(readBack('c1').source, 'api');
+  for (const missing of [undefined, null]) {
+    assert.equal(readBack(missing).source, 'external');
+    assert.equal(readBack(missing, 'swapped').source, 'external');
+  }
 }));
 
 test('send_message keep_unread:true on a manually-flagged chat (unreadCount 0, isMarkedUnread) re-flags', () => withLedger(async () => {
