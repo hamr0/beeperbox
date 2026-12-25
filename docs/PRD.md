@@ -296,7 +296,7 @@ no bookmark yet = Beeper's unreadCount (no request, never capped, nothing stored
 - **Bounded count.** The `after` paging stops at 100 items; more sets `agent_unread_capped: true` (same meaning as v0.11.0: the count is a lower bound).
 - **Before the agent has a pointer for the chat** (set by `read_chat` or a first `poll_messages`, §11.2). The count is Beeper's `unreadCount`, so it follows the human reading. There is no seeding from `lastReadMessageSortKey`; messages from before the agent's first use never count (§11.2).
 - **Cheap path.** In `list_unread`, a chat whose latest-message preview id is already in the bookmark's ids counts 0 with no request. Every other bookmarked chat costs a request per count. Limit: Beeper's preview can lag behind the actual messages (seen in 2 of 100 live chats), so `list_unread` can count 0 while something newer exists; `get_chat` does not take this shortcut.
-- **Merged chats** use the merged chat's own cursor; Beeper does the mixing.
+- **Merged chats** use the merged chat's own cursor. Wrong: it loses messages. Replaced by one pointer per member chat (§11.3).
 - **Storage.** The bookmarks file replaces `agent-positions.json`; the v0.11.0 file is moved aside, not converted.
 
 **Proven live (2026-12-24/25, POCs in the session scratchpad, every check with a control that can fail).** Exact set after a cursor: 10/10 (BotFather). Multi-page after an old cursor: 16/16 across Telegram, LinkedIn, WhatsApp, Matrix, plus 48 WhatsApp tie checks. Arrival order: a Telegram reply stamped earlier than our `/help` is still ordered after it (4/4). Cursor reuse after 12 min: 5/5. Cursor survives a container restart: 2 chats, exact. Late WhatsApp: a message typed with the phone offline was stamped on reconnect and returned after the bookmark.
@@ -344,7 +344,38 @@ no bookmark yet = Beeper's unreadCount (no request, never capped, nothing stored
 
 **Out of scope.** Beeper's WebSocket (`/v1/ws`) as the source of messages: its docs say delivery is at-most-once with no replay after a disconnect. The POC may use it to check answers. Also out: a new tool, marking anything read in Beeper, resetting a pointer to a date.
 
-**Modules.** 1 `since` + `poll_messages` with `agent_name` on the pointer (built, opt-in, v0.12.0). Next release, only after the cost is measured on a Raspberry Pi: 2 callers without `agent_name` (multis): old `{ts, ids}` cursors carried over, a generated name inside the cursor · 3 webhook on the pointer · 4 delete the timestamp cursor code, docs, CHANGELOG.
+**Modules.** 1 `since` + `poll_messages` with `agent_name` on the pointer (built, opt-in, v0.12.0). Next release (cost on a Raspberry Pi measured 2026-12-25: 1.44 s for one poll), after §11.3: 2 callers without `agent_name` (multis): old `{ts, ids}` cursors carried over, a generated name inside the cursor · 3 webhook on the pointer · 4 delete the timestamp cursor code, docs, CHANGELOG.
+
+### 11.3 Planned: one agent pointer per member of a merged chat (v0.13.0)
+
+**Problem.** v0.12.0 saves one pointer on the merged chat and uses Beeper's cursor for it as if it were a normal chat's. For a merged chat Beeper returns the same value as `oldestCursor` and `newestCursor`: one position per member for each direction, and `after` reads the newest half. Saving `oldestCursor` at first look therefore skips what is new. Reproduced on 2026-12-26 with Beeper 4.3.448's own merged paging code behind a fake API, against the released server; a normal chat passed the first two as control:
+
+| Case | Merged chat |
+|---|---|
+| First batch not confirmed (agent crashed) | lost |
+| 5 new at first look, `limit: 2` | 2 delivered, 3 lost |
+| Two chats the agent has read get merged | old messages delivered again |
+| Unmerged after being read as merged | those messages delivered again |
+
+**How Beeper does it** (API spec and app code, 4.3.448). A merged chat has no read pointer. Each member keeps its own, the unread count is the sum of the members, and the app marks read per member. `GET /v1/chats` lists the merged chat and leaves its members out. Since 4.3.104 the merged chat carries `merge.chatIDs` and each member `mergedIntoChatID`.
+
+**Design.** The agent's pointer is stored under member ids, never under a merged chat's id.
+
+| Call on a merged chat | Effect |
+|---|---|
+| count (`list_unread`, `get_chat`) | sum over the members |
+| `read_chat` | moves every member's pointer |
+| `poll_messages` | asks each member after its own pointer; the confirmation names members |
+
+- A send returns the member it went through. Reading that member moves its pointer, so the merged chat's count follows. No change to `send_message`.
+- A chat without `merge` (including Beeper before 4.3.104) works as in v0.12.0. Only merged chats cost extra requests, one per member.
+- A pointer saved on a merged chat by v0.12.0 is not converted. Cost: messages since the agent's first use can arrive once more.
+
+**Not proven.** A real merged chat (none on this account: Michael tests after release). `keep_unread` on a merged chat with real unread messages and no flag (asked in #48).
+
+**Out of scope.** `list_inbox` beyond 100 chats; choosing which member a send goes through.
+
+**Modules.** 1 pointers per member · 2 merged chats visible in the `Chat` schema (`merge.chatIDs`, `mergedIntoChatID`) · then §11.2 modules 2 to 4, with the webhook also recognising sends made over stdio, and failed chats reported in the `poll_messages` response. §11.2 waits for module 1: it would otherwise bring this bug to callers without `agent_name` and to the webhook.
 
 Candidates discussed, not built:
 

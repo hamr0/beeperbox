@@ -224,7 +224,10 @@ async function beeperFetch(path, opts = {}) {
   }
   try {
     const r = await fetch(`${BEEPER_API}${path}`, init);
-    if (!r.ok) throw rpcError(-32001, `beeper api ${r.status}: ${(await r.text()).slice(0, 200)}`);
+    if (!r.ok) {
+      // httpStatus is for callers here only: clients see the code and message.
+      throw Object.assign(rpcError(-32001, `beeper api ${r.status}: ${(await r.text()).slice(0, 200)}`), { httpStatus: r.status });
+    }
     // Binary mode (opts.raw): return the bytes + content-type instead of
     // parsing JSON — used by download_asset to serve attachment bytes. Enforce
     // the byte cap twice: the Content-Length header (reject before buffering a
@@ -916,7 +919,8 @@ async function pollChats(args) {
   const raw = args.chat_id
     ? [await beeperFetch(`/v1/chats/${encodeURIComponent(args.chat_id)}`)]
     : unwrapList(await beeperFetch('/v1/chats?limit=100'), 'chats');
-  return raw.map((c) => normalizeChat(c, accounts));
+  // `pointers` is internal (for agent_name): a poll never returns these objects.
+  return raw.map((c) => ({ ...normalizeChat(c, accounts), pointers: mergedMembers(c) || [c.id] }));
 }
 
 async function pollMessages(args) {
@@ -1079,6 +1083,17 @@ function getBookmark(agentName, chatID) {
   return loadBookmarks()[agentKey(agentName)]?.chats[chatID];
 }
 
+// A merged chat (`merge.chatIDs`) has no read pointer: Beeper keeps one per
+// member, and the merged chat's cursor cannot serve as one. So agent pointers are
+// kept under member ids. Returns those ids, or null for a chat that is not merged.
+function mergedMembers(raw) {
+  return raw.merge?.chatIDs?.length ? raw.merge.chatIDs : null;
+}
+
+// merge.chatIDs lists every membership, also chats that are not on this device
+// (404). Like Beeper, skip such a member. Ask this about merged members only.
+const notOnDevice = (e) => e.httpStatus === 404;
+
 // The only writer of bookmarks.
 function setBookmark(agentName, chatID, { cursor, ids }) {
   agentRecord(agentName).chats[chatID] = { cursor, ids };
@@ -1172,15 +1187,32 @@ async function agentNewMessages(chatID, agentName) {
 // Agent unread for one RAW chat: what is new, minus our own and hidden
 // (reactions). No pointer yet: Beeper's own unreadCount, with no request. With
 // `previewShortcut`, no request (count 0) when the latest message is already
-// read. Returns { count, capped } or null on failure.
+// read. A merged chat is the sum of its members; one without a pointer adds its
+// own unreadCount. Returns { count, capped } or null on failure.
 async function agentUnreadFor(raw, agentName, { previewShortcut } = {}) {
   agentRecord(agentName);
-  const bookmark = getBookmark(agentName, raw.id);
-  if (!bookmark) return { count: raw.unreadCount || 0, capped: false };
-  if (previewShortcut && bookmark.ids.includes(String(raw.preview?.id))) return { count: 0, capped: false };
+  const members = mergedMembers(raw);
+  const ids = members || [raw.id];
+  if (!ids.some((id) => getBookmark(agentName, id))) return { count: raw.unreadCount || 0, capped: false };
+  // Not for a merged chat: the preview proves a read in one member only.
+  if (previewShortcut && !members && getBookmark(agentName, raw.id).ids.includes(String(raw.preview?.id))) return { count: 0, capped: false };
   try {
-    const { items, more } = await agentNewMessages(raw.id, agentName);
-    return { count: items.filter((m) => !m.isSender && !m.isHidden).length, capped: more };
+    let count = 0;
+    let capped = false;
+    for (const id of ids) {
+      try {
+        if (!getBookmark(agentName, id)) {
+          count += (await beeperFetch(`/v1/chats/${encodeURIComponent(id)}`)).unreadCount || 0;
+          continue;
+        }
+        const { items, more } = await agentNewMessages(id, agentName);
+        count += items.filter((m) => !m.isSender && !m.isHidden).length;
+        capped = capped || more;
+      } catch (e) {
+        if (!(members && notOnDevice(e))) throw e;
+      }
+    }
+    return { count, capped };
   } catch (e) {
     bookmarksLog(`unread count for ${raw.id} failed (${e.message})`);
     return null;
@@ -1189,8 +1221,9 @@ async function agentUnreadFor(raw, agentName, { previewShortcut } = {}) {
 
 // ─── agent poll ───────────────────────────────────────────────────
 // poll_messages with agent_name. Its cursor is the confirmation: for each chat in
-// the batch, [chat_id, delivered ids]. Passing it back marks those ids read. Ids
-// are only ever added, so an old cursor cannot rewind anything.
+// the batch (in a merged chat, each member), [chat_id, delivered ids]. Passing it
+// back marks those ids read. Ids are only ever added, so an old cursor cannot
+// rewind anything.
 const AGENT_POLL_PARALLEL = 4;
 
 function encodeAgentCursor(agent, moves) {
@@ -1230,24 +1263,25 @@ async function pollAgentMessages(args) {
     setBookmark(name, chatID, { cursor: b?.cursor || '', ids: [...new Set([...(b?.ids || []), ...ids])] });
   }
 
-  const queue = await pollChats(args);
+  // One entry per pointer: a merged chat has one per member.
+  const queue = (await pollChats(args)).flatMap((chat) => chat.pointers.map((id) => ({ id, chat })));
   const fresh = [];
-  const listedAs = new Map(); // message → the listed chat's id
+  const pointerOf = new Map(); // message → the chat id its pointer is kept under
   let more = false;
   const worker = async () => {
-    for (let c = queue.shift(); c; c = queue.shift()) {
+    for (let q = queue.shift(); q; q = queue.shift()) {
       try {
-        const r = await agentNewMessages(c.id, name);
-        // Keyed by the listed chat: a merged chat's messages carry a child's id.
+        const r = await agentNewMessages(q.id, name);
         for (const m of r.items) {
-          const msg = normalizeMessage(m, c);
-          listedAs.set(msg, c.id);
+          const msg = normalizeMessage(m, q.chat);
+          pointerOf.set(msg, q.id);
           fresh.push(msg);
         }
         more = more || r.more;
       } catch (e) {
+        if (q.id !== q.chat.id && notOnDevice(e)) continue; // an absent merged member
         // Nothing of this chat is marked read, so it comes on a later poll.
-        bookmarksLog(`poll of ${c.id} failed (${e.message})`);
+        bookmarksLog(`poll of ${q.id} failed (${e.message})`);
       }
     }
   };
@@ -1256,7 +1290,7 @@ async function pollAgentMessages(args) {
   const { delivered, hasMore } = selectDelivery(fresh, null, page);
   const next = new Map();
   for (const m of delivered) {
-    const chatID = listedAs.get(m);
+    const chatID = pointerOf.get(m);
     if (!next.has(chatID)) next.set(chatID, []);
     next.get(chatID).push(m.id);
   }
@@ -1307,10 +1341,25 @@ async function callTool(name, args) {
     case 'read_chat': {
       if (!args.chat_id) throw rpcError(-32602, 'read_chat requires chat_id');
       const limit = Math.min(Math.max(args.limit || 20, 1), 100);
-      const [accounts, chatRaw, { items: list, first }] = await Promise.all([
+      const chatReq = beeperFetch(`/v1/chats/${encodeURIComponent(args.chat_id)}`);
+      // Merged chat with agent_name: each member's newest page, read BEFORE the
+      // returned page, so a message arriving in between stays unread.
+      const membersReq = args.agent_name && chatReq.then((raw) => Promise.all(
+        (mergedMembers(raw) || []).map(async (id) => {
+          try {
+            return [id, (await fetchMessages(id, 1)).first];
+          } catch (e) {
+            if (!notOnDevice(e)) throw e;
+            return [id]; // no page, so no pointer
+          }
+        }),
+      ));
+      const pageReq = () => fetchMessages(args.chat_id, limit);
+      const [accounts, chatRaw, { items: list, first }, members] = await Promise.all([
         getAccountMap(),
-        beeperFetch(`/v1/chats/${encodeURIComponent(args.chat_id)}`),
-        fetchMessages(args.chat_id, limit),
+        chatReq,
+        membersReq ? membersReq.then(pageReq) : pageReq(),
+        membersReq,
       ]);
       const chat = normalizeChat(chatRaw, accounts);
       // Beeper returns newest first; reverse so oldest comes first within the page
@@ -1320,8 +1369,13 @@ async function callTool(name, args) {
       // Read up to the newest message, whatever the limit: bookmark one page
       // back (Beeper's own cursor) plus every id on that newest page, so a
       // same-second arrival is still after the cursor and not yet read.
-      if (args.agent_name && first?.items.length && first.oldestCursor) {
-        setBookmark(args.agent_name, args.chat_id, { cursor: String(first.oldestCursor), ids: first.items.map((m) => String(m.id)) });
+      // A merged chat does this for each member instead.
+      if (args.agent_name) {
+        for (const [id, newest] of mergedMembers(chatRaw) ? members : [[args.chat_id, first]]) {
+          if (newest?.items.length && newest.oldestCursor) {
+            setBookmark(args.agent_name, id, { cursor: String(newest.oldestCursor), ids: newest.items.map((m) => String(m.id)) });
+          }
+        }
       }
       return applyEchoTags(msgs, Date.now());
     }

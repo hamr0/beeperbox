@@ -2014,10 +2014,16 @@ test('send_message leaves the bookmark and the agent count unchanged; no extra c
 // ── poll_messages with agent_name (PRD §11.2): the agent's own pointer ───
 // A Beeper with a real log per chat: `key` is Beeper's order (arrival), the
 // timestamp is independent of it; cursors are per chat and pages never split a key.
+// `merges` (merged id → member ids) behaves like Beeper's merged chats: the list
+// shows the merged chat instead of its members, and its pages carry ONE blob
+// ({oldest, newest}: member → key) as both oldestCursor and newestCursor.
 function logBeeper({ pageSize = 20 } = {}) {
   const chats = new Map();
   const calls = [];
   const failing = new Set();
+  const merges = new Map();
+  const gone = new Set(); // ids Beeper answers 404 for: not on this device
+  const extra = new Map(); // chat id → more raw chat fields
   let key = 0;
   let n = 0;
   const ensure = (id) => { if (!chats.has(id)) chats.set(id, []); return chats.get(id); };
@@ -2027,21 +2033,56 @@ function logBeeper({ pageSize = 20 } = {}) {
     ensure(chat).push(m);
     return m.id;
   };
+  const unreadOf = (id) => extra.get(id)?.unreadCount || 0;
+  const chatRaw = (id) => {
+    const of = merges.get(id);
+    return {
+      id, title: id, accountID: 'matrix', unreadCount: 0, ...extra.get(id),
+      ...(of && { unreadCount: of.reduce((n, x) => n + unreadOf(x), 0), merge: { chatIDs: of } }),
+    };
+  };
+  const mergedPage = (of, cur, direction) => {
+    const blob = cur === null ? null : JSON.parse(Buffer.from(cur, 'base64').toString());
+    const after = !!blob && direction === 'after';
+    const next = { oldest: { ...blob?.oldest }, newest: { ...blob?.newest } };
+    let more = false;
+    const items = of.flatMap((id) => {
+      const from = (after ? blob.newest : blob?.oldest)?.[id];
+      const pool = (chats.get(id) || []).filter((x) => from === undefined || (after ? x.key > Number(from) : x.key < Number(from)));
+      const page = after ? pool.slice(0, pageSize) : pool.slice(-pageSize);
+      more = more || pool.length > page.length;
+      if (page.length) {
+        if (!after || next.oldest[id] === undefined) next.oldest[id] = String(page[0].key);
+        if (after || next.newest[id] === undefined) next.newest[id] = String(page.at(-1).key);
+      }
+      return page;
+    }).sort((x, y) => y.timestamp.localeCompare(x.timestamp));
+    const both = Buffer.from(JSON.stringify(next)).toString('base64');
+    return { items, hasMore: more, newestCursor: both, oldestCursor: both };
+  };
   global.fetch = async (url) => {
     const u = new URL(String(url));
     calls.push(`${u.pathname}${u.search}`);
     const ok = (body) => ({ ok: true, status: 200, text: async () => JSON.stringify(body) });
-    const chatRaw = (id) => ({ id, title: id, accountID: 'matrix', unreadCount: 0 });
+    const boom = { ok: false, status: 500, text: async () => 'boom' };
+    const asked = u.pathname.match(/^\/v1\/chats\/([^/]+)/);
+    if (asked && gone.has(decodeURIComponent(asked[1]))) {
+      return { ok: false, status: 404, text: async () => '{"message":"Chat not found","code":"NOT_FOUND"}' };
+    }
     if (u.pathname === '/v1/accounts') return ok([acct('matrix', 'Beeper')]);
-    if (u.pathname === '/v1/chats') return ok({ items: [...chats.keys()].slice(0, 100).map(chatRaw) });
+    if (u.pathname === '/v1/chats') {
+      const members = new Set([...merges.values()].flat());
+      return ok({ items: [...chats.keys()].filter((id) => !members.has(id)).concat([...merges.keys()]).slice(0, 100).map(chatRaw) });
+    }
     let m = u.pathname.match(/^\/v1\/chats\/([^/]+)$/);
-    if (m) return ok(chatRaw(decodeURIComponent(m[1])));
+    if (m) return failing.has(decodeURIComponent(m[1])) ? boom : ok(chatRaw(decodeURIComponent(m[1])));
     m = u.pathname.match(/^\/v1\/chats\/([^/]+)\/messages$/);
     if (!m) return ok({});
     const id = decodeURIComponent(m[1]);
-    if (failing.has(id)) return { ok: false, status: 500, text: async () => 'boom' };
+    if (failing.has(id)) return boom;
     const all = chats.get(id) || [];
     const cur = u.searchParams.get('cursor');
+    if (merges.has(id)) return ok(mergedPage(merges.get(id), cur, u.searchParams.get('direction')));
     const after = u.searchParams.get('direction') === 'after';
     if (cur !== null) assert.ok(cur.startsWith(`${id}@`), `cursor ${cur} used on ${id}`);
     const at = cur === null ? null : Number(cur.slice(id.length + 1));
@@ -2063,7 +2104,7 @@ function logBeeper({ pageSize = 20 } = {}) {
       oldestCursor: page.length ? `${id}@${page[0].key}` : null,
     });
   };
-  return { add, ensure, chats, calls, failing };
+  return { add, ensure, chats, calls, failing, merges, extra, gone };
 }
 
 const SINCE = Date.parse('2026-06-01T00:00:00.000Z');
@@ -2356,6 +2397,248 @@ agentTest('without agent_name poll_messages writes no agent state and uses the t
   const seed = await S.pollMessages({});
   assert.ok(S.decodeCursor(seed.cursor).ts !== undefined);
   assert.equal(fs.existsSync(S.bookmarksPath()), false);
+});
+
+// ── merged chats (PRD §11.3): one pointer per member ─────────────
+const countOf = async (id) => (await S.callTool('get_chat', { chat_id: id, agent_name: 'a' })).agent_unread_count;
+const readAs = (id, o = {}) => S.callTool('read_chat', { chat_id: id, agent_name: 'a', ...o });
+// Members A and B with history; `merged` shows them as chat M.
+function mergedBeeper(merged = true) {
+  const b = logBeeper();
+  history(b, 'A', 30);
+  history(b, 'B', 30);
+  if (merged) b.merges.set('M', ['A', 'B']);
+  return b;
+}
+const onMembersOnly = () => {
+  assert.equal(S.getBookmark('a', 'M'), undefined);
+  assert.ok(S.getBookmark('a', 'A') && S.getBookmark('a', 'B'));
+};
+// The agent is already in use, so the first poll of the merged chat can deliver.
+const used = () => S.setBookmark('a', 'other', { cursor: '', ids: [] });
+
+agentTest('merged chat: an unconfirmed first batch comes again', async () => {
+  const b = mergedBeeper();
+  used();
+  const want = [b.add('A', later(1)), b.add('B', later(2))];
+  const first = await poll();
+  const again = await poll();
+  assert.deepEqual([idsOf(first), idsOf(again)], [want, want]);
+  assert.deepEqual(first.messages.map((m) => m.chat_id), ['A', 'B']);
+  assert.deepEqual(idsOf(await poll(again.cursor)), []);
+  onMembersOnly();
+});
+
+agentTest('merged chat: 5 new at first look with limit 2 all arrive once', async () => {
+  const b = mergedBeeper();
+  used();
+  const want = [1, 2, 3, 4, 5].map((i) => b.add(i % 2 ? 'A' : 'B', later(i)));
+  assert.deepEqual((await drain(undefined, { limit: 2 })).got, want);
+  onMembersOnly();
+});
+
+agentTest('merged chat: merging two chats already read delivers and counts nothing old', async () => {
+  const b = mergedBeeper(false);
+  let { cursor } = await poll();
+  b.add('A', later(1));
+  b.add('B', later(2));
+  ({ cursor } = await drain(cursor));
+  b.merges.set('M', ['A', 'B']);
+  assert.equal(await countOf('M'), 0);
+  assert.deepEqual((await drain(cursor)).got, []);
+});
+
+agentTest('merged chat: unmerging after reading as merged delivers nothing old', async () => {
+  const b = mergedBeeper(false);
+  let { cursor } = await poll();
+  b.merges.set('M', ['A', 'B']);
+  const m = b.add('A', later(1));
+  const read1 = await drain(cursor);
+  assert.deepEqual(read1.got, [m]);
+  b.merges.delete('M');
+  assert.deepEqual((await drain(read1.cursor)).got, []);
+});
+
+agentTest('merged chat: read_chat moves every member; count 0, then a new message in either member counts 1', async () => {
+  const b = mergedBeeper();
+  used();
+  b.add('A', later(1));
+  b.add('B', later(2));
+  b.calls.length = 0;
+  await S.callTool('read_chat', { chat_id: 'M' });
+  assert.equal(b.calls.filter((c) => c !== '/v1/accounts').length, 2, 'without agent_name: the chat and one page');
+  await readAs('M');
+  onMembersOnly();
+  assert.equal(await countOf('M'), 0);
+  b.add('A', later(3));
+  assert.equal(await countOf('M'), 1);
+  await readAs('M');
+  b.add('B', later(4));
+  assert.equal(await countOf('M'), 1);
+});
+
+agentTest('merged chat: reading one member lowers the merged count by that member only', async () => {
+  const b = mergedBeeper();
+  used();
+  await readAs('M');
+  b.add('A', later(1));
+  b.add('A', later(2));
+  const inB = b.add('B', later(3));
+  assert.equal(await countOf('M'), 3);
+  await readAs('A');
+  assert.equal(await countOf('M'), 1);
+  assert.deepEqual(idsOf(await poll(undefined, { chat_id: 'B' })), [inB]);
+});
+
+agentTest('merged chat: partial pointers add the other member\'s own unreadCount; none at all costs no request', async () => {
+  const b = mergedBeeper();
+  b.extra.set('A', { unreadCount: 7 });
+  b.extra.set('B', { unreadCount: 4 });
+  b.calls.length = 0;
+  assert.equal(await countOf('M'), 11);
+  assert.deepEqual(b.calls.filter((c) => c !== '/v1/accounts'), ['/v1/chats/M']);
+  await readAs('A');
+  b.add('A', later(1));
+  assert.equal(await countOf('M'), 5);
+  const [listed] = await S.callTool('list_unread', { agent_name: 'a' });
+  assert.deepEqual([listed.id, listed.agent_unread_count], ['M', 5]);
+});
+
+agentTest('merged chat: the list preview shortcut is not used', async () => {
+  const b = mergedBeeper();
+  used();
+  await readAs('M');
+  b.add('B', later(1));
+  // an id already read in A (v0.12.0 kept it under M)
+  b.extra.set('M', { preview: { id: S.getBookmark('a', 'A')?.ids[0] || S.getBookmark('a', 'M')?.ids[0] } });
+  const [listed] = await S.callTool('list_unread', { agent_name: 'a' });
+  assert.equal(listed?.agent_unread_count, 1);
+});
+
+agentTest('merged chat: one failing member omits the count, does not drop the others from a poll, and loses nothing', async () => {
+  const b = mergedBeeper();
+  let { cursor } = await poll();
+  const m1 = b.add('A', later(1));
+  const m2 = b.add('B', later(2));
+  b.failing.add('B');
+  assert.ok(!('agent_unread_count' in await S.callTool('get_chat', { chat_id: 'M', agent_name: 'a' })));
+  const r = await poll(cursor);
+  assert.deepEqual(idsOf(r), [m1]);
+  b.failing.delete('B');
+  assert.deepEqual(idsOf(await poll(r.cursor)), [m2]);
+  onMembersOnly();
+});
+
+agentTest('merged chat: a failing GET of a member without a pointer omits the count', async () => {
+  const b = mergedBeeper();
+  await readAs('A');
+  b.failing.add('B');
+  assert.ok(!('agent_unread_count' in await S.callTool('get_chat', { chat_id: 'M', agent_name: 'a' })));
+});
+
+agentTest('merged chat: a message arriving during read_chat stays unread', async () => {
+  const b = mergedBeeper();
+  used();
+  const inner = global.fetch;
+  let arrived;
+  global.fetch = async (url) => {
+    // just before the returned (merged) page is served
+    if (!arrived && String(url).endsWith('/v1/chats/M/messages')) arrived = b.add('A', later(1));
+    return inner(url);
+  };
+  assert.equal((await readAs('M')).at(-1).id, arrived);
+  assert.equal(await countOf('M'), 1);
+});
+
+agentTest('not a merged chat: read_chat with agent_name costs the chat and one page, as without', async () => {
+  const b = logBeeper();
+  history(b, 'c1');
+  b.extra.set('c1', { merge: { chatIDs: [] } });
+  await readAs('c1');
+  assert.deepEqual(b.calls.filter((c) => c !== '/v1/accounts'), ['/v1/chats/c1', '/v1/chats/c1/messages']);
+  assert.ok(S.getBookmark('a', 'c1'));
+});
+
+agentTest('merged chat: a v0.12.0 pointer on the merged id is ignored and its cursor does not throw', async () => {
+  const b = mergedBeeper();
+  b.extra.set('A', { unreadCount: 2 });
+  const blob = Buffer.from(JSON.stringify({ oldest: {}, newest: {} })).toString('base64');
+  S.setBookmark('a', 'M', { cursor: blob, ids: ['gone'] });
+  assert.equal(await countOf('M'), 2);
+  const old = Buffer.from(JSON.stringify({ agent: 'a', moves: [['M', ['x']]] })).toString('base64');
+  const m = b.add('B', later(1));
+  assert.deepEqual(idsOf(await poll(old)), [m]);
+});
+
+// Beeper lists every membership in merge.chatIDs, also chats this device lacks.
+function withAbsentMember() {
+  const b = mergedBeeper();
+  b.merges.set('M', ['A', 'X', 'B']);
+  b.gone.add('X');
+  return b;
+}
+async function stderrOf(fn) {
+  const write = process.stderr.write;
+  let out = '';
+  process.stderr.write = (s) => { out += s; return true; };
+  try { await fn(); } finally { process.stderr.write = write; }
+  return out;
+}
+
+agentTest('merged chat: a member not on this device (404) adds 0 to the count', async () => {
+  const b = withAbsentMember();
+  b.extra.set('B', { unreadCount: 4 });
+  await readAs('A');
+  b.add('A', later(1));
+  assert.equal(await countOf('M'), 5, 'no pointer on the absent member');
+  S.setBookmark('a', 'X', { cursor: 'X@1', ids: [] });
+  assert.equal(await countOf('M'), 5, 'a pointer from when it was on the device');
+  const [listed] = await S.callTool('list_unread', { agent_name: 'a' });
+  assert.equal(listed.agent_unread_count, 5);
+});
+
+agentTest('merged chat: read_chat skips a member not on this device and moves the others', async () => {
+  const b = withAbsentMember();
+  used();
+  const m = b.add('A', later(1));
+  assert.equal((await readAs('M')).at(-1).id, m);
+  onMembersOnly();
+  assert.equal(S.getBookmark('a', 'X'), undefined);
+  assert.equal(await countOf('M'), 0);
+});
+
+agentTest('merged chat: a poll neither fails nor logs for a member not on this device', async () => {
+  const b = withAbsentMember();
+  used();
+  const want = [b.add('A', later(1)), b.add('B', later(2))];
+  const log = await stderrOf(async () => assert.deepEqual((await drain()).got, want));
+  assert.equal(log, '');
+});
+
+agentTest('control: a 500 from a member, or a 404 from a chat that is not one, still errors, omits and logs', async () => {
+  for (const [merged, id, set] of [[true, 'B', 'failing'], [false, 'B', 'gone']]) {
+    S._resetLedger();
+    fs.rmSync(S.bookmarksPath(), { force: true });
+    const b = mergedBeeper(merged);
+    b.add('B', later(1));
+    used();
+    await readAs('A');
+    b.add('A', later(2));
+    const inner = global.fetch;
+    // A chat that is not merged: its messages fail while it is still listed.
+    global.fetch = async (url) => (!merged && String(url).includes('/chats/B/messages')
+      ? { ok: false, status: 404, text: async () => 'nope' } : inner(url));
+    if (merged) b[set].add(id);
+    const target = merged ? 'M' : 'B';
+    if (!merged) S.setBookmark('a', 'B', { cursor: 'B@1', ids: [] });
+    const log = await stderrOf(async () => {
+      await assert.rejects(readAs(target), /beeper api (500|404)/);
+      assert.ok(!('agent_unread_count' in await S.callTool('get_chat', { chat_id: target, agent_name: 'a' })));
+      assert.equal((await poll()).messages.length, 1, 'A only');
+    });
+    assert.match(log, /unread count for .* failed/);
+    assert.match(log, /poll of B failed/);
+  }
 });
 
 // Known gap: at the first look a chat is read newest-first and the walk stops at
