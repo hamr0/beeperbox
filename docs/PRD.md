@@ -335,9 +335,9 @@ no bookmark yet = Beeper's unreadCount (no request, never capped, nothing stored
 
 **Module 1 live (2026-12-25, two `/help` to BotFather).** Every message and reply once, including across a restart; an unconfirmed batch came again; a reply stamped earlier than our own message was delivered; two agents independent. Cost: 101 to 102 requests, 0.56 to 0.84 s per poll, idle or not. The timestamp path makes only a few requests when idle.
 
-**Known gap.** A chat the agent has no pointer for is read newest-first until a whole page is older than `since`. If Beeper loads a page or more of old history on top of a new message before it is delivered, that message is missed. Found by the randomized test, which now leaves this case out; a `todo` test reproduces it. Not seen on real Beeper.
+**Known gap.** A chat where the agent's pointer has no cursor yet (no pointer, or only confirmed ids, so also a chat already delivered from) is read newest-first until a whole page is older than `since`. If Beeper loads one page (20 to 25 messages) or more of old history on top of a new message before it is delivered, that message is missed. Found by the randomized test, which now leaves this case out; a `todo` test reproduces it. Not seen on real Beeper.
 
-**Accepted.** A late message stamped before the agent's `since` is treated as history. A chat outside the first 100 is seen once a new message brings it into the list, as today.
+**Accepted.** A late message stamped before the agent's `since` is treated as history. A chat outside the first 100 is seen once a new message brings it into the list. With `agent_name` it then delivers everything since the agent's pointer there, or since its first use, like a device that was away. Without a name it delivers only what is newer than the last poll.
 
 **Out of scope.** Beeper's WebSocket (`/v1/ws`) as the source of messages: its docs say delivery is at-most-once with no replay after a disconnect. The POC may use it to check answers. Also out: a new tool, marking anything read in Beeper, resetting a pointer to a date.
 

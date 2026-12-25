@@ -169,7 +169,7 @@ Full-text search across all messages in all chats. Hits include `chat_id` + `net
 
 ### `poll_messages`
 
-The **watch primitive** — a passive "what's new since I last looked?" feed for a poll loop. Returns every message that arrived after an opaque `cursor`, across all recent chats (or one chat if `chat_id` is given). **Read-only: it never marks anything read, never archives, never mutates** — call it as often as you like with zero side effects.
+The **watch primitive** — a passive "what's new since I last looked?" feed for a poll loop. Returns every message that arrived after an opaque `cursor`, across all recent chats (or one chat if `chat_id` is given). **It never marks anything read in Beeper, never archives, never sends.** Without `agent_name` it is read-only: call it as often as you like with zero side effects. With `agent_name` it saves that agent's own read pointer, and passing a returned `cursor` back marks that batch read for that name.
 
 **Arguments:** `{cursor?: string, chat_id?: string, limit?: integer(1..100) = 50, agent_name?: string}`.
 **Returns:** `{cursor: string, messages: Message[], has_more: boolean, seeded?: true, gaps?: string[]}`.
@@ -177,25 +177,25 @@ The **watch primitive** — a passive "what's new since I last looked?" feed for
 How the loop works:
 
 1. **Seed.** First call, omit `cursor`. You get back `{cursor, messages: [], seeded: true}` — an empty backlog and a starting cursor meaning *"from now"*. (The seed also marks the existing messages at the high-water timestamp as seen, so nothing that already existed is redelivered on the next poll; a genuinely new message arriving in that same second is still delivered, except one that lands while the seed call itself is running, which counts as already there, consistent with "from now". A seed can fail if Beeper errors while it reads the newest chats; call it again to retry. While no chat has activity yet, e.g. right after a Beeper restart, the seed returns an empty cursor; each later poll with it finishes the seed, returning no messages and `seeded: true`, so just keep polling.)
-2. **Poll.** Pass the cursor back. You receive only messages newer than it, oldest-first, plus a fresh cursor. Persist the new cursor.
+2. **Poll.** Pass the cursor back. You receive only messages newer than it, oldest-first, plus a fresh cursor. Handle the messages, then persist the new cursor.
 3. **Repeat.** Sleep your chosen interval (the *policy* is yours — beeperbox only provides the *ability*), then poll again with the latest cursor.
 
 ```javascript
 let cursor = (await mcp.callTool('poll_messages', {})).cursor;   // seed: from now
 while (true) {
   const { cursor: next, messages, has_more } = await mcp.callTool('poll_messages', { cursor });
-  cursor = next;                          // persist this to disk — it's restart-safe
   for (const m of messages) {
     if (m.source === 'api') continue;     // skip our own programmatic sends (echo-guard)
     await handle(m);                       // m.sender.is_self may be true: the owner's own Note-to-self command
   }
+  cursor = next;                          // persist this to disk after handling; a crash before this repeats the batch
   if (!has_more) await sleep(POLL_INTERVAL_MS);  // has_more ⇒ poll again immediately, more is pending
 }
 ```
 
-**With `agent_name` (opt-in): the agent's own read pointer.** The loop is the same, but beeperbox asks Beeper what came after that agent's pointer in each of the 100 most recent chats, instead of comparing timestamps. Out-of-order messages are not skipped and there are no `gaps`. The pointer moves only when you pass the returned `cursor` back, so an unconfirmed batch comes again after a crash. The pointer is shared with `read_chat` and `agent_unread_count`: a message you already saw with `read_chat` (same name) does not come again. Messages stamped before the agent's first use are history: `read_chat` returns them, polls never do. Cost: about 100 requests per poll (0.6 to 0.8 s on a desktop, not measured on a Raspberry Pi), so poll less often than without a name. A cursor from a poll without `agent_name` is refused; omit it on the first call. Limit: in a chat you have no pointer for yet, a new message can be missed if Beeper loads 20 or more old messages on top of it first.
+**With `agent_name` (opt-in): the agent's own read pointer.** The loop is the same, but the first poll is not always empty: if another call already used the name, messages since then are delivered. beeperbox asks Beeper what came after that agent's pointer in each of the 100 most recent chats, instead of comparing timestamps. Out-of-order messages are not skipped and there are no `gaps`. The pointer moves only when you pass the returned `cursor` back, so an unconfirmed batch comes again after a crash. The pointer is shared with `read_chat` and `agent_unread_count`: a message you already saw with `read_chat` (same name) does not come again. Messages stamped before the agent's first use are history: `read_chat` returns them, polls never do. Cost: about 100 requests per poll (0.6 to 0.8 s on a desktop, not measured on a Raspberry Pi), so poll less often than without a name. A cursor from a poll without `agent_name` is refused; omit it on the first call. A chat outside those 100 is checked only once a new message brings it back in. It then delivers everything since your pointer there, or since your agent's first use. Limit: a new message can be missed in a chat where beeperbox has not saved a position for your agent yet. That can include a chat it already delivered messages from, until a later call finds nothing new there or you `read_chat` it. It happens if Beeper loads one page (20 to 25 messages, whichever it sends) or more of messages from before your agent's first use on top of the new one before you get it.
 
-**Restart-resumable.** Without `agent_name`, the cursor is opaque and fully stateless server-side — save it to disk and resume across a process or container restart with no missed or duplicated messages. Same-millisecond messages are deduplicated by id, so the classic seed/poll/dedup off-by-ones don't apply.
+**Restart-resumable.** Without `agent_name`, the cursor is opaque and fully stateless server-side — save it to disk and resume across a process or container restart with no missed or duplicated messages. If you save it after handling, as above, a crash in between repeats that batch. Same-millisecond messages are deduplicated by id, so the classic seed/poll/dedup off-by-ones don't apply.
 
 **Includes your own messages on purpose.** `sender.is_self` may be `true` — the owner messaging themselves in Note to self is a real inbound signal (often the command channel for an assistant). **To stop an agent from answering its own sends, branch on `source`, not `is_self`** (see the Message schema below): `source: "api"` means *this* beeperbox sent it via `send_message`/`note_to_self` — skip it; `source: "external"` is everything else, the human owner's own messages included.
 
@@ -526,15 +526,14 @@ let cursor = loadCursor() || (await mcp.callTool('poll_messages', {})).cursor; /
 
 while (running) {
   const { cursor: next, messages, has_more } = await mcp.callTool('poll_messages', { cursor });
-  cursor = next;
-  saveCursor(cursor);
-
   for (const m of messages) {
     if (m.source === 'api') continue;             // skip our own programmatic sends — NOT is_self
     // m.sender.is_self may be true: the owner's own Note-to-self command is a real signal
     const reply = await llm.handle(m);
     if (reply) await mcp.callTool('send_message', { chat_id: m.chat_id, text: reply, client_tag: m.id });
   }
+  cursor = next;
+  saveCursor(cursor);                             // after handling: a crash before this repeats the batch
 
   if (!has_more) await sleep(POLL_INTERVAL_MS);    // has_more ⇒ keep polling, don't sleep yet
 }

@@ -44,7 +44,7 @@ Follow-up to #48: a `keep_unread` fix for merged chats (not yet confirmed on a r
 
 - `poll_messages` without `agent_name` and the webhook can skip a message that Beeper timestamps earlier than one already delivered. Not new in this version. `poll_messages` with `agent_name` does not have this; the plan is to move both over in the next release.
 - `poll_messages` without `agent_name` and the webhook stop paging a chat at the first page holding a message older than the cursor. If Beeper lists an out-of-order older message among new ones, older new messages in that chat can be skipped, without a `gaps` entry. Same planned fix as above.
-- With `agent_name`, `poll_messages` can miss a new message in a chat the agent has no pointer for yet, if Beeper loads 20 or more old messages on top of it before it is delivered. Found with a stub, not seen on real Beeper.
+- With `agent_name`, `poll_messages` can miss a new message in a chat where no position is saved for the agent yet (this can include a chat it already delivered from), if Beeper loads one page (20 to 25 messages) or more of old history on top of it before it is delivered. Found with a stub, not seen on real Beeper.
 - With `agent_name`, `list_unread` can report `agent_unread_count` 0 when Beeper's chat preview lags behind the newest message. The lag can last (seen live on 3 of 100 chats, behind by days). `get_chat` is not affected.
 
 ## [0.11.0] — 2026-12-02 `[MINOR]`

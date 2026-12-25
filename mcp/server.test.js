@@ -12,10 +12,16 @@ const os = require('node:os');
 const path = require('node:path');
 const fs = require('node:fs');
 
-// Every temp file goes in one folder (os.tmpdir() reads TMPDIR), removed when the run ends.
+// Every temp file goes in one folder (os.tmpdir() reads TMPDIR), removed when this process ends.
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'beeperbox-test-'));
 process.env.TMPDIR = TMP;
-process.on('exit', () => fs.rmSync(TMP, { recursive: true, force: true }));
+// A helper removes it, not an 'exit' hook: that does not run on Ctrl-C or a kill. Its
+// stdin closes when this process is gone; detached, so Ctrl-C does not reach it.
+const cleaner = require('node:child_process').spawn(process.execPath,
+  ['-e', `process.stdin.resume().on('end', () => fs.rmSync(${JSON.stringify(TMP)}, { recursive: true, force: true }))`],
+  { detached: true, stdio: ['pipe', 'ignore', 'ignore'] });
+cleaner.unref();
+cleaner.stdin.unref();
 
 // beeperFetch refuses to run without a token (read at module load), and the
 // account-map tests below drive it through a stubbed global.fetch.
