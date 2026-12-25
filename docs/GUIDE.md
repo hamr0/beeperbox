@@ -508,7 +508,7 @@ beeperbox exposes 12 semantic tools over Model Context Protocol on two interchan
 | `list_unread` | — | Array of `Chat` (unread only) | "What needs my attention?" — primary inbox check. A chat can be listed with agent_unread_count 0 (the human has not read it in Beeper, but you have), so filter on agent_unread_count > 0 for "needs my attention". |
 | `poll_messages` | — | `{cursor, messages: Message[], has_more}` | Watch loop: "what's new since I last looked?" — passive, restart-resumable, echo-guarded |
 | `get_chat` | `chat_id` | `Chat` | Refresh one chat's state before replying |
-| `read_chat` | `chat_id` | Array of `Message` (oldest first) | Pull conversation context for the LLM to reason about (marks the chat read for your `agent_unread_count` up to the newest message, even if `limit` is smaller than the unread count; pass `limit >= agent_unread_count` to see all of it) |
+| `read_chat` | `chat_id` | Array of `Message` (oldest first) | Pull conversation context for the LLM to reason about (marks the chat read for your (`agent_name`'s) `agent_unread_count` up to the newest message, even if `limit` is smaller than the unread count; pass `limit >= agent_unread_count` to see all of it) |
 | `search_messages` | `query` | Array of `Message` | Follow-up lookups, historical context, "what did X say about Y" |
 | `send_message` | `chat_id`, `text` | `{chat_id, message_id, pending_message_id, resolved, client_tag, status}` | The headline reply/notify tool (optional `client_tag` echo key; optional `keep_unread` re-flags a previously unread chat after the send). `message_id` is the resolved final bridge id when `resolved: true`, else the pending id |
 | `note_to_self` | `text` | same | Agent self-notes, debug output, scheduled reminders — auto-resolves to the Beeper-native Note to self chat (won't leak into per-platform saved-messages chats) |
@@ -537,10 +537,12 @@ Chat:
   last_message_at  ISO 8601 timestamp of the most recent activity
   unread_count     integer
   marked_unread    boolean (manually flagged unread; list_unread includes these)
-  agent_unread_count    integer (get_chat / list_unread only): YOUR unread count, independent of the human's Beeper read state;
-                        read_chat (to the newest message, regardless of limit) and send_message move your position forward, poll_messages / webhook / list_* never do.
-                        One sortKey per chat in agent-positions.json beside sent-ledger.json; starts at Beeper's read marker.
-  agent_unread_capped   true only when agent_unread_count is a lower bound (newest page all unread, more exist)
+  agent_unread_count    integer (get_chat / list_unread only): YOUR unread count, per agent_name (optional argument of
+                        list_unread / get_chat / read_chat, default "default"), independent of the human's Beeper read state.
+                        Only read_chat moves it (to the newest message, regardless of limit); send_message, poll_messages,
+                        webhook and list_* never do. Before your first read_chat of a chat it is Beeper's own unread count.
+                        One bookmark per agent and chat in agent-bookmarks.json beside sent-ledger.json.
+  agent_unread_capped   true only when agent_unread_count is a lower bound (more than 100 messages since your bookmark)
 
 Message:
   id               stable message identifier
@@ -610,7 +612,7 @@ EOF
 
 The client spawns a fresh server process per session; stdio becomes the protocol channel and the MCP server inherits the container's `BEEPER_TOKEN` env automatically.
 
-Each beeperbox process needs its own config dir: the sent-ledger (echo-guard), agent positions and webhook state are per process, and two processes on one dir lose entries. The `-e XDG_CONFIG_HOME=…` above keeps the stdio process apart from the container's HTTP server (inside the persisted volume); give each further stdio client running at the same time its own name, and if you set `BEEPERBOX_SENT_LEDGER`, override that per process too, since it wins over `XDG_CONFIG_HOME`.
+Each beeperbox process needs its own config dir: the sent-ledger (echo-guard), agent bookmarks and webhook state are per process, and two processes on one dir lose entries. The `-e XDG_CONFIG_HOME=…` above keeps the stdio process apart from the container's HTTP server (inside the persisted volume); give each further stdio client running at the same time its own name, and if you set `BEEPERBOX_SENT_LEDGER`, override that per process too, since it wins over `XDG_CONFIG_HOME`.
 
 **HTTP transport (remote agents, web, no-code tools)** — point your client at `http://localhost:23375` (or the appropriate host/IP if you've tunneled it). No configuration needed beyond the URL — the same server handles both transports out of one file.
 

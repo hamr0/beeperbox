@@ -754,7 +754,7 @@ const TOOLS = [
   },
   {
     name: 'get_chat',
-    description: 'Fetch metadata for one specific chat by ID. Returns the same Chat schema as list_inbox so the caller does not need to learn a second shape. Use this when you have a chat ID from a previous call (e.g. from list_inbox or search_messages) and need its current state — most often to check unread_count, last_message_at, or title before replying. Also carries agent_unread_count: your own unread count for this chat (messages from others since you last read_chat\'d or sent), independent of the human\'s Beeper read state; agent_unread_capped:true means the count is a lower bound.',
+    description: 'Fetch metadata for one specific chat by ID. Returns the same Chat schema as list_inbox so the caller does not need to learn a second shape. Use this when you have a chat ID from a previous call (e.g. from list_inbox or search_messages) and need its current state — most often to check unread_count, last_message_at, or title before replying. Also carries agent_unread_count: your own unread count for this chat (messages from others since you, as agent_name, last read_chat\'d it; before your first read_chat, Beeper\'s own unread count); agent_unread_capped:true means the count is a lower bound.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -767,7 +767,7 @@ const TOOLS = [
   },
   {
     name: 'read_chat',
-    description: 'Fetch the most recent messages from one chat. Marks the chat read for agent_unread_count up to the newest message, even if limit is smaller than the unread count; pass limit >= agent_unread_count to see every unread message. Returns messages in chronological order (oldest to newest within the page) with normalized sender info, network, and chat_id propagated to every message. Use this to read context before replying, or to pull the last few messages of a conversation for the LLM to reason about.',
+    description: 'Fetch the most recent messages from one chat. Marks the chat read for your (agent_name\'s) agent_unread_count up to the newest message, even if limit is smaller than the unread count; pass limit >= agent_unread_count to see every unread message. Returns messages in chronological order (oldest to newest within the page) with normalized sender info, network, and chat_id propagated to every message. Use this to read context before replying, or to pull the last few messages of a conversation for the LLM to reason about.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -831,7 +831,7 @@ const TOOLS = [
   },
   {
     name: 'send_message',
-    description: 'Send a text message to a chat. The headline write operation. Use this to reply to a customer, send a notification, or initiate a conversation. The chat must already exist (use a chat_id from list_inbox / list_unread / search_messages / get_chat). Markdown is supported in the text. To reply specifically to one message rather than just adding to the conversation, pass reply_to_message_id. Returns the new message ID for downstream operations like react_to_message. Pass keep_unread:true to keep the chat showing unread in Beeper if it was unread before this send (a send otherwise marks the chat read); the exact unread divider cannot be restored (Beeper limitation). A send also moves your own agent_unread_count position to the sent message, so messages that arrived since your last read_chat stop counting as unread for you; read_chat first if you need them.',
+    description: 'Send a text message to a chat. The headline write operation. Use this to reply to a customer, send a notification, or initiate a conversation. The chat must already exist (use a chat_id from list_inbox / list_unread / search_messages / get_chat). Markdown is supported in the text. To reply specifically to one message rather than just adding to the conversation, pass reply_to_message_id. Returns the new message ID for downstream operations like react_to_message. Pass keep_unread:true to keep the chat showing unread in Beeper if it was unread before this send (a send otherwise marks the chat read); the exact unread divider cannot be restored (Beeper limitation). A send does not mark the chat read for agent_unread_count once you have read_chat\'d it: only read_chat does.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -861,7 +861,7 @@ const TOOLS = [
   },
   {
     name: 'list_unread',
-    description: 'List chats that have one or more unread messages. Same Chat schema as list_inbox, filtered to only chats where unread_count > 0 or marked_unread is true (manually flagged unread, e.g. via send_message keep_unread), or agent_unread_count > 0 (your own unread count — set by read_chat/send_message, independent of the human\'s Beeper read state; shown on each result). A chat can be listed with agent_unread_count 0 (the human has not read it in Beeper, but you have), so filter on agent_unread_count > 0 for "needs my attention". Use this as the primary "what needs my attention right now?" tool — agents typically call this first to triage, then read_chat on each result to fetch the actual unread messages.',
+    description: 'List chats that have one or more unread messages. Same Chat schema as list_inbox, filtered to only chats where unread_count > 0 or marked_unread is true (manually flagged unread, e.g. via send_message keep_unread), or agent_unread_count > 0 (your own unread count, per agent_name — moved only by read_chat; shown on each result). A chat can be listed with agent_unread_count 0 (the human has not read it in Beeper, but you have), so filter on agent_unread_count > 0 for "needs my attention". Use this as the primary "what needs my attention right now?" tool — agents typically call this first to triage, then read_chat on each result to fetch the actual unread messages.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1153,7 +1153,7 @@ async function callTool(name, args) {
     case 'read_chat': {
       if (!args.chat_id) throw rpcError(-32602, 'read_chat requires chat_id');
       const limit = Math.min(Math.max(args.limit || 20, 1), 100);
-      const [accounts, chatRaw, { items: list }] = await Promise.all([
+      const [accounts, chatRaw, { items: list, first }] = await Promise.all([
         getAccountMap(),
         beeperFetch(`/v1/chats/${encodeURIComponent(args.chat_id)}`),
         fetchMessages(args.chat_id, limit),
@@ -1163,6 +1163,12 @@ async function callTool(name, args) {
       // (more natural for an LLM building a conversation thread).
       const page = list.slice(0, limit);
       const msgs = page.map((m) => normalizeMessage(m, chat)).reverse();
+      // Read up to the newest message, whatever the limit: bookmark one page
+      // back (Beeper's own cursor) plus every id on that newest page, so a
+      // same-second arrival is still after the cursor and not yet read.
+      if (first?.items.length && first.oldestCursor) {
+        setBookmark(args.agent_name, args.chat_id, { cursor: String(first.oldestCursor), ids: first.items.map((m) => String(m.id)) });
+      }
       return applyEchoTags(msgs, Date.now());
     }
 

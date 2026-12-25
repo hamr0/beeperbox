@@ -1832,3 +1832,62 @@ test('bookmark store: list_unread, get_chat and read_chat take an optional agent
     if (has) assert.ok(!(t.inputSchema.required || []).includes('agent_name'));
   }
 });
+
+// ── agent bookmarks (PRD §11.1 module 3): read_chat sets, send does not ──
+const read = (args) => S.callTool('read_chat', { chat_id: 'c1', ...args });
+
+test('read_chat bookmark: newest page\'s oldestCursor + every id on it, whatever the limit; count then 0, a new message 1', () => withLedger(async () => {
+  const history = { c1: items(1, 45) };
+  stubAgent({ chats: [chatRaw({ unreadCount: 30 })], history });
+  assert.equal((await read({ limit: 5 })).length, 5);
+  const b = S.getBookmark('default', 'c1');
+  assert.equal(b.cursor, '26');
+  assert.deepEqual([...b.ids].sort(), items(26, 45).map((m) => m.id).sort());
+  assert.equal(await count(), 0);
+  history.c1.push(item(46));
+  assert.equal(await count(), 1);
+}));
+
+test('read_chat bookmark: a limit spanning pages still bookmarks the newest page', () => withLedger(async () => {
+  stubAgent({ chats: [chatRaw()], history: { c1: items(1, 45) } });
+  assert.equal((await read({ limit: 40 })).length, 40);
+  assert.equal(S.getBookmark('default', 'c1').cursor, '26');
+  assert.equal(S.getBookmark('default', 'c1').ids.length, 20);
+  assert.equal(await count(), 0);
+}));
+
+test('read_chat bookmark: a same-second message arriving after the read is counted', () => withLedger(async () => {
+  const history = { c1: items(1, 3) };
+  stubAgent({ chats: [chatRaw()], history });
+  await read();
+  history.c1.push(item(3, { id: 'tie' }));
+  assert.equal(await count(), 1);
+}));
+
+test('read_chat bookmark: written for that agent_name only', () => withLedger(async () => {
+  stubAgent({ chats: [chatRaw({ unreadCount: 3 })], history: { c1: items(1, 3) } });
+  await read({ agent_name: 'a' });
+  assert.equal(await count({ agent_name: 'a' }), 0);
+  assert.equal(await count({ agent_name: 'b' }), 3);
+  assert.equal(S.getBookmark('default', 'c1'), undefined);
+}));
+
+test('read_chat bookmark: an empty first page leaves the bookmark', () => withLedger(async () => {
+  stubAgent({ chats: [chatRaw()], history: {} });
+  S.setBookmark('default', 'c1', { cursor: '7', ids: ['m7'] });
+  assert.deepEqual(await read(), []);
+  assert.deepEqual(S.getBookmark('default', 'c1'), { cursor: '7', ids: ['m7'] });
+}));
+
+test('send_message leaves the bookmark and the agent count unchanged; no extra chat GET', () => withLedger(async () => {
+  const history = { c1: items(1, 3) };
+  const calls = stubAgent({ chats: [chatRaw({ unreadCount: 3 })], history });
+  await read();
+  history.c1.push(item(4), item(5, { isSender: true })); // one inbound, then ours
+  const before = S.getBookmark('default', 'c1');
+  calls.length = 0;
+  await S.callTool('send_message', { chat_id: 'c1', text: 'hi' });
+  assert.ok(!calls.includes('GET /v1/chats/c1'));
+  assert.deepEqual(S.getBookmark('default', 'c1'), before);
+  assert.equal(await count(), 1);
+}));
