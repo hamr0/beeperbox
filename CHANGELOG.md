@@ -12,6 +12,47 @@ beeperbox follows [Semantic Versioning 2.0.0](https://semver.org/) with one conc
 
 Published tags on GHCR: `:X.Y.Z` (exact, immutable), `:X.Y` (rolling within a minor), `:X` (rolling within a major — always `:0` today), `:latest` (newest release tag, rebuilt weekly on the newest Beeper that passed the gates, never below the `beeper-version.txt` floor), `:previous` (the prior `:latest`, moved only when the code or Beeper changes), `:next` (master with the newest stable Beeper Desktop that passed the gates, updated weekly; a passing `:next` promotes its Beeper to `:latest` automatically), `:next-beeper-X.Y.Z` (a specific Beeper build of `:next`), `:edge` (every push to `master`, may break).
 
+## [0.13.0] — 2026-12-26 `[MINOR]`
+
+Follow-up to #48: unread messages in merged chats are tracked per member chat, and merged chats are visible in the `Chat` schema. `poll_messages` and the webhook no longer compare timestamps to find new messages; every caller now uses Beeper's cursors. **Contains breaking changes: polling costs more, the webhook default interval is 20 s, `gaps` and `possible_gap` are gone, and going back to 0.12.0 is not clean, see below.** Still 12 tools.
+
+### Breaking
+
+- **Each poll now makes about 100 requests to Beeper.** Every `poll_messages` call, also without `agent_name`, and the webhook now ask Beeper about each of the 100 most recent chats. Polling every few seconds costs more than before. Measured in the container on a desktop: polling every 3 s took 41% of one core, against 22% with the old method (16% with no polling at all); every 20 s is about the same as idle. Raise your interval to about 20 s, or accept the cost.
+- **The webhook polls every 20 s by default (`BEEPERBOX_WEBHOOK_INTERVAL_MS=20000`, was 10000).** The floor is still 1000.
+- **`gaps` is gone from the `poll_messages` result, and `possible_gap` from the webhook payload.** A busy chat is no longer flagged and cut off: what does not fit in one poll comes on later polls.
+- **Back up the config volume before upgrading. There is no way back to 0.12.0 without a loss.** 0.12.0 cannot read the new cursors of a poll without `agent_name`: such a consumer has to drop its saved cursor and start from now. The webhook on 0.12.0 moves its state file aside and loses a pending batch. Upgrading needs nothing: old cursors and `webhook-state.json` carry over.
+- **Read pointers that 0.12.0 saved on a merged chat are not converted.** Messages since the agent's first use can arrive once more.
+
+### Changed
+
+- **A stdio process can now share the config directory with the HTTP server.** The documented stdio command no longer sets a separate `XDG_CONFIG_HOME`. If you followed the 0.12.0 advice and now drop it, the named-agent read pointers in that directory are left behind, and a saved `agent_name` cursor is refused if the shared directory has no state for that name: omit it once. Keeping the separate directory still works.
+- **`poll_messages` without `agent_name` keeps its read state on the server,** in `agent-bookmarks.json`, under a generated name carried in the cursor. A batch counts as read when you pass its cursor back, so it comes again after a crash. The cursor is not refused if that state is lost: it is rebuilt from the cursor. An idle poll returns the cursor you passed in (except the first poll with a cursor from 0.12.0 or earlier).
+
+### Added
+
+- **`Chat.merged_chat_ids` and `Chat.merged_into_chat_id`.** The first is on a merged chat, the second on a member of one; other chats have neither. An agent holding the member id that a send returned can find the whole conversation. Needs Beeper 4.3.104 or newer.
+- **`failed_chats` on the `poll_messages` result.** Ids of chats Beeper could not return; their messages come on a later poll. It is present only when there are some. If no chat could be read, the call returns an error instead.
+
+### Fixed
+
+- **With `agent_name`, messages in merged chats could be lost or delivered again (#48).** New messages could be lost at the first look at a merged chat, and merging or unmerging chats delivered old ones again. Read pointers are now kept per member chat, and the merged chat's `agent_unread_count` is the sum of its members. Tested against a fake Beeper only, not yet on a real merged chat.
+- **A message stamped earlier than one already delivered is no longer skipped** by `poll_messages` without `agent_name` or by the webhook.
+- **Polls without `agent_name` and the webhook no longer stop paging a chat at an older message,** so newer messages behind it are not skipped.
+- **A chat Beeper fails to return during a `poll_messages` call is reported in `failed_chats`,** instead of looking like it has nothing new.
+- **The webhook recognises sends made over stdio** when both use the same config directory, so it no longer reports the agent's own reply as `source: "external"`. The two processes also no longer erase each other's saved sends and read pointers.
+- **A message's `network` comes from its own account.** Messages read through a merged chat showed the merged chat's network instead of the member's.
+
+### Known issues
+
+- `poll_messages` and the webhook can miss a new message in a chat they have not looked at yet, or in a brand-new chat until its first messages are confirmed, if Beeper loads one page (20 to 25 messages) or more of old history on top of it first. Since this version it also applies without `agent_name`. Found with a stub, not seen on real Beeper.
+- If the saved read state of a caller without `agent_name` (or of the webhook) is lost or has been removed after 30 days unused, an older message that was not delivered yet can be skipped. See "Restart-resumable" in `beeperbox.context.md`.
+- Every `poll_messages` call without a cursor stores a new read state (about 20 KB, kept for 30 days). Save the cursor and pass it back instead of calling without one each time.
+- There is no lock between processes: under constant writes by two of them, a few sends or read pointers can be lost.
+- The webhook payload does not carry `failed_chats`; a chat that fails there is only logged to stderr.
+- With `agent_name`, `list_unread` can report `agent_unread_count` 0 when Beeper's chat preview lags behind the newest message. The lag can last (seen live on 3 of 100 chats, behind by days). `get_chat` is not affected.
+- The merged-chat changes in this release are tested only against a fake Beeper, not yet on a real merged chat.
+
 ## [0.12.0] — 2026-12-25 `[MINOR]`
 
 Follow-up to #48: a `keep_unread` fix for merged chats (not yet confirmed on a real one), and the agent's own unread count is opt-in. Also fixes `poll_messages` and `read_chat` reading only one page (about 20 messages) of a chat. **Contains breaking changes for v0.11.0 users of `agent_unread_count`, and for anyone running the webhook from a `--stdio` process only, see below.** Still 12 tools.

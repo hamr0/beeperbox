@@ -1,7 +1,7 @@
 # beeperbox — Integration Guide
 
 > For AI assistants and developers wiring beeperbox into an agent project.
-> v0.12.0 | Docker (linux/amd64 + linux/arm64), or `npx beeperbox` lite mode | vanilla Node >= 18 | 0 runtime deps | Apache-2.0
+> v0.13.0 | Docker (linux/amd64 + linux/arm64), or `npx beeperbox` lite mode | vanilla Node >= 18 | 0 runtime deps | Apache-2.0
 >
 > Full human setup walkthrough (noVNC login, token creation, `.env` file, troubleshooting): [docs/GUIDE.md](docs/GUIDE.md)
 
