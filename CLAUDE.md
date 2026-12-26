@@ -128,10 +128,11 @@ the lite-mode boot check would log a misleading failure on every container start
   Note-to-self commands are also `is_self: true`, and excluding those would kill the primary UX.
   Beeper returns a pending ID on send and a different final bridge ID on read-back, hence the
   resolve step plus a time-boxed text fallback.
-- **`poll_messages` cursor** (`encodeCursor` / `isAfterCursor` / `advanceCursor` / `selectDelivery`).
-  An opaque, restart-resumable cursor of `{ts, ids-at-that-ts}`; no implicit mark-read.
-  `selectDelivery` fetches with headroom over the page size and delivers the oldest page — without
-  that, a chat receiving more than `page` messages between polls silently loses the oldest ones.
+- **`poll_messages` cursor** (`pollMessages` / `pollPointers` / `decodeCursor` / `generatedState`).
+  One polling path: per-chat Beeper cursors plus read ids (`agent-bookmarks.json`), never timestamp
+  comparison. A returned cursor confirms its batch. Without `agent_name` the state is kept under a
+  generated name carried in the cursor, with `ts` (newest delivered) to rebuild it from: such a cursor is
+  never refused. Pre-0.13 `{ts, ids}` cursors take that route. No implicit mark-read.
 - **`download_asset` guard** (`assertServableSrcUrl`). Allows `mxc://` / `localmxc://`, and `file://`
   **only inside Beeper's media cache** — real srcURLs are frequently `file://` there, so a blanket
   `file://` block breaks attachment resolution. Blocks traversal (including double-encoded), a
@@ -139,7 +140,7 @@ the lite-mode boot check would log a misleading failure on every container start
 
 ### Opt-in webhook (`webhookConfig` / `webhookTick`)
 
-Off unless `BEEPERBOX_WEBHOOK_URL` is set. An in-process loop calls `pollMessages` with its **own** persisted
+Off unless `BEEPERBOX_WEBHOOK_URL` is set. An in-process loop (every 20 s by default) calls `pollMessages` with its **own** persisted
 cursor (`webhook-state.json` beside the sent-ledger) and POSTs one Standard Webhooks request per batch.
 At-least-once: the batch is saved as `pending` *before* the POST and the cursor advances only on a 2xx.
 Invalid config exits at startup; a corrupt/unreadable state file is moved aside, never silently reseeded over.

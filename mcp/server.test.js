@@ -29,12 +29,10 @@ process.env.BEEPER_TOKEN = process.env.BEEPER_TOKEN || 'test-token';
 
 const S = require('./server.js');
 
-// ── cursor encode/decode ──────────────────────────────────────────
-test('encode/decode is a round-trip', () => {
-  const state = { ts: '2026-06-15T10:00:00.000Z', ids: ['a', 'b'] };
-  assert.deepEqual(S.decodeCursor(S.encodeCursor(state)), state);
-});
+// A poll cursor as releases up to v0.12.0 made it.
+const oldCursor = (ts, ids = []) => Buffer.from(JSON.stringify({ ts, ids })).toString('base64');
 
+// ── cursor encode/decode ──────────────────────────────────────────
 test('absent cursor decodes to null (seed mode)', () => {
   assert.equal(S.decodeCursor(undefined), null);
   assert.equal(S.decodeCursor(''), null);
@@ -52,121 +50,13 @@ test('malformed cursor is rejected with -32602, not silently treated as seed', (
 test('decodeCursor rejects an oversized ids array (crafted cursor, CPU-amplification guard)', () => {
   // A real cursor only holds the ids sharing one high-water millisecond (a
   // handful); anything large is crafted/corrupt and must not be paid for.
-  const big = S.encodeCursor({ ts: '2026-06-15T10:00:00.000Z', ids: Array.from({ length: 5000 }, (_, i) => 'i' + i) });
+  const big = oldCursor('2026-06-15T10:00:00.000Z', Array.from({ length: 5000 }, (_, i) => 'i' + i));
   assert.throws(() => S.decodeCursor(big), /cursor too large/);
 });
 
 test('decodeCursor still accepts a normal-sized ids array', () => {
-  const ok = S.encodeCursor({ ts: '2026-06-15T10:00:00.000Z', ids: ['a', 'b', 'c'] });
-  assert.equal(S.decodeCursor(ok).ids.length, 3);
-});
-
-// ── isAfterCursor ─────────────────────────────────────────────────
-test('isAfterCursor: strictly-newer ts is after', () => {
-  const cur = { ts: '2026-06-15T10:00:00.000Z', ids: [] };
-  assert.equal(S.isAfterCursor({ id: '1', timestamp: '2026-06-15T10:00:01.000Z' }, cur), true);
-  assert.equal(S.isAfterCursor({ id: '1', timestamp: '2026-06-15T09:59:59.000Z' }, cur), false);
-});
-
-test('isAfterCursor: same ts dedups on id — seen id is NOT after, unseen id IS', () => {
-  const cur = { ts: '2026-06-15T10:00:00.000Z', ids: ['seen'] };
-  assert.equal(S.isAfterCursor({ id: 'seen', timestamp: '2026-06-15T10:00:00.000Z' }, cur), false);
-  assert.equal(S.isAfterCursor({ id: 'fresh', timestamp: '2026-06-15T10:00:00.000Z' }, cur), true);
-});
-
-test('isAfterCursor: null timestamp never enters the feed (cannot be cursor-ordered)', () => {
-  const cur = { ts: '2026-06-15T10:00:00.000Z', ids: [] };
-  assert.equal(S.isAfterCursor({ id: '1', timestamp: null }, cur), false);
-});
-
-// ── advanceCursor ─────────────────────────────────────────────────
-test('advanceCursor: a newer ts resets the id set to that ts', () => {
-  const prev = { ts: '2026-06-15T10:00:00.000Z', ids: ['old'] };
-  const next = S.advanceCursor(prev, [{ id: 'new', timestamp: '2026-06-15T10:05:00.000Z' }]);
-  assert.deepEqual(next, { ts: '2026-06-15T10:05:00.000Z', ids: ['new'] });
-});
-
-test('advanceCursor: messages at the high-water ts accumulate (and dedup) into ids', () => {
-  const prev = { ts: '2026-06-15T10:00:00.000Z', ids: ['a'] };
-  const next = S.advanceCursor(prev, [
-    { id: 'b', timestamp: '2026-06-15T10:00:00.000Z' },
-    { id: 'b', timestamp: '2026-06-15T10:00:00.000Z' }, // duplicate
-  ]);
-  assert.equal(next.ts, '2026-06-15T10:00:00.000Z');
-  assert.deepEqual([...next.ids].sort(), ['a', 'b']);
-});
-
-// ── end-to-end cursor walk: seed → poll → dedup → restart-resume ───
-test('a full poll walk delivers each message exactly once, even across a "restart"', () => {
-  // Simulate a chat's newest-first message history growing between polls.
-  const round1 = [
-    { id: 'm2', timestamp: '2026-06-15T10:00:02.000Z' },
-    { id: 'm1', timestamp: '2026-06-15T10:00:01.000Z' },
-  ];
-  // Seed from "now" = newest existing message.
-  let cur;
-  // Seed marks the existing message(s) at the high-water ts as seen (the real
-  // seed returns their ids), so nothing existing surfaces on the first poll.
-  cur = S.decodeCursor(S.encodeCursor({ ts: '2026-06-15T10:00:02.000Z', ids: ['m2'] }));
-  let fresh = round1.filter((m) => S.isAfterCursor(m, cur));
-  assert.deepEqual(fresh.map((m) => m.id), []);
-  cur = S.advanceCursor(cur, fresh);
-
-  // New messages arrive, including two sharing a millisecond.
-  const round2 = [
-    { id: 'm4', timestamp: '2026-06-15T10:00:05.000Z' },
-    { id: 'm3b', timestamp: '2026-06-15T10:00:03.000Z' },
-    { id: 'm3a', timestamp: '2026-06-15T10:00:03.000Z' },
-    { id: 'm2', timestamp: '2026-06-15T10:00:02.000Z' }, // already delivered
-  ];
-  fresh = round2.filter((m) => S.isAfterCursor(m, cur));
-  assert.deepEqual(fresh.map((m) => m.id).sort(), ['m3a', 'm3b', 'm4']);
-
-  // Persist the cursor as a string, drop everything (process restart), reload.
-  const persisted = S.encodeCursor(S.advanceCursor(cur, fresh));
-  const resumed = S.decodeCursor(persisted);
-
-  // Re-poll the same history after restart: nothing is re-delivered.
-  const again = round2.filter((m) => S.isAfterCursor(m, resumed));
-  assert.deepEqual(again, []);
-});
-
-// ── selectDelivery: over-page bursts must not lose or duplicate ───
-test('selectDelivery: a burst larger than the page is delivered fully across polls, no loss/no dupes', () => {
-  // 120 fresh messages, strictly increasing timestamps; page = 50.
-  const base = Date.parse('2026-06-15T10:00:00.000Z');
-  const all = Array.from({ length: 120 }, (_, i) => ({
-    id: 'm' + String(i).padStart(3, '0'),
-    timestamp: new Date(base + i * 1000).toISOString(),
-  }));
-
-  let cur = { ts: '', ids: [] };  // everything is "after" an empty cursor
-  const seen = new Set();
-  let polls = 0;
-  let hasMore = true;
-  while (hasMore && polls < 10) {
-    // Re-derive fresh from the full set each poll (what the handler does after
-    // re-fetching) — the cursor, not a server-side queue, is the only state.
-    const fresh = all.filter((m) => S.isAfterCursor(m, cur));
-    const r = S.selectDelivery(fresh, cur, 50);
-    for (const m of r.delivered) {
-      assert.ok(!seen.has(m.id), `duplicate delivery of ${m.id}`);
-      seen.add(m.id);
-    }
-    cur = r.next;
-    hasMore = r.hasMore;
-    polls++;
-  }
-  assert.equal(seen.size, 120, 'every message delivered exactly once');
-  assert.equal(polls, 3, '120 / page 50 = 3 polls');  // catches a cursor that jumps past undelivered msgs
-});
-
-test('selectDelivery: a single under-page batch delivers all at once with hasMore=false', () => {
-  const base = Date.parse('2026-06-15T10:00:00.000Z');
-  const fresh = Array.from({ length: 10 }, (_, i) => ({ id: 'm' + i, timestamp: new Date(base + i * 1000).toISOString() }));
-  const r = S.selectDelivery(fresh, { ts: '', ids: [] }, 50);
-  assert.equal(r.delivered.length, 10);
-  assert.equal(r.hasMore, false);
+  const ok = oldCursor('2026-06-15T10:00:00.000Z', ['a', 'b', 'c']);
+  assert.equal(S.decodeCursor(ok).known.length, 3);
 });
 
 // ── normalizeAttachments (pure passthrough of raw attachments[]) ──
@@ -610,82 +500,42 @@ const T0 = '2026-06-15T10:00:00.000Z';
 const T1 = '2026-06-15T10:00:05.000Z';
 const pm = (id, ts) => ({ id, chatID: 'c1', timestamp: ts, text: id, type: 'TEXT' });
 
+// poll_messages keeps state beside the ledger now: a temp one, and a set clock.
+const seededAt = (at, fn) => () => withLedger(async () => {
+  S._resetAccountCache();
+  S._setNow(() => Date.parse(at));
+  try { await fn(); } finally { global.fetch = REAL_FETCH; S._setNow(); S._resetAccountCache(); }
+});
+
 for (const mode of ['inbox', 'chat_id']) {
-  test(`pollMessages seed (${mode}): no redelivery of existing high-water msgs; a new same-ts msg is still delivered`, async () => {
-    S._resetAccountCache();
+  test(`pollMessages seed (${mode}): no redelivery of existing msgs; a new msg in the same second is delivered`, seededAt(T1, async () => {
     const state = {
       chats: [{ id: 'c1', title: 'one', accountID: 'matrix', lastActivity: T1 }],
       msgs: { c1: [pm('b', T1), pm('a', T1), pm('old', T0)] },
     };
     stubBeeper(state);
     const base = mode === 'chat_id' ? { chat_id: 'c1' } : {};
-    try {
-      const seed = await S.pollMessages({ ...base });
-      assert.equal(seed.seeded, true);
-      assert.deepEqual(seed.messages, []);
-      assert.equal(seed.has_more, false);
-      const sc = S.decodeCursor(seed.cursor);
-      assert.equal(sc.ts, T1);
-      assert.deepEqual([...sc.ids].sort(), ['a', 'b']);
+    const seed = await S.pollMessages({ ...base });
+    assert.equal(seed.seeded, true);
+    assert.deepEqual(seed.messages, []);
+    assert.equal(seed.has_more, false);
 
-      // Same data again: zero messages (old code: a and b both redelivered).
-      const p1 = await S.pollMessages({ ...base, cursor: seed.cursor });
-      assert.deepEqual(p1.messages, []);
+    // Same data again: zero messages.
+    const p1 = await S.pollMessages({ ...base, cursor: seed.cursor });
+    assert.deepEqual(p1.messages, []);
 
-      // A genuinely new message in the SAME second must still arrive (never-miss).
-      state.msgs.c1 = [pm('new', T1), pm('b', T1), pm('a', T1), pm('old', T0)];
-      const p2 = await S.pollMessages({ ...base, cursor: p1.cursor });
-      assert.deepEqual(p2.messages.map((m) => m.id), ['new']);
-    } finally { global.fetch = REAL_FETCH; S._resetAccountCache(); }
-  });
+    // A genuinely new message in the SAME second must still arrive (never-miss).
+    state.msgs.c1 = [pm('new', T1), pm('b', T1), pm('a', T1), pm('old', T0)];
+    const p2 = await S.pollMessages({ ...base, cursor: p1.cursor });
+    assert.deepEqual(p2.messages.map((m) => m.id), ['new']);
+  }));
 }
 
-test('pollMessages seed (multi-chat): ids from every chat tied at the high-water ts; older chats are not fetched; no redelivery', async () => {
-  S._resetAccountCache();
+test('pollMessages seed (fetch failure): a failing chat does not fail the seed, and its history is not replayed', seededAt(T1, async () => {
   const mk = (chat, id, ts) => ({ id, chatID: chat, timestamp: ts, text: id, type: 'TEXT' });
   const state = {
-    chats: [
-      { id: 'A', title: 'a', accountID: 'matrix', lastActivity: T1 },
-      { id: 'B', title: 'b', accountID: 'matrix', lastActivity: T1 },
-      { id: 'C', title: 'c', accountID: 'matrix', lastActivity: T0 },
-    ],
-    msgs: {
-      A: [mk('A', 'a-new', T1), mk('A', 'a-old', T0)],
-      B: [mk('B', 'b-new', T1), mk('B', 'b-old', T0)],
-      C: [mk('C', 'c-old', T0)],
-    },
-  };
-  stubBeeper(state);
-  const stub = global.fetch;
-  const msgFetches = [];
-  global.fetch = async (url, ...rest) => {
-    const m = String(url).match(/\/v1\/chats\/([^/?]+)\/messages/);
-    if (m) msgFetches.push(decodeURIComponent(m[1]));
-    return stub(url, ...rest);
-  };
-  try {
-    const seed = await S.pollMessages({});
-    assert.equal(seed.seeded, true);
-    const sc = S.decodeCursor(seed.cursor);
-    assert.equal(sc.ts, T1);
-    assert.deepEqual([...sc.ids].sort(), ['a-new', 'b-new']);
-    assert.deepEqual([...msgFetches].sort(), ['A', 'B'], 'seed must fetch only chats tied at maxTs (not C)');
-    assert.ok(!msgFetches.includes('C'));
-
-    const p1 = await S.pollMessages({ cursor: seed.cursor });
-    assert.deepEqual(p1.messages, []);
-  } finally { global.fetch = REAL_FETCH; S._resetAccountCache(); }
-});
-
-test('pollMessages seed (fetch failure): a 5xx on a tied chat rejects the seed — no partial cursor; retry succeeds', async () => {
-  S._resetAccountCache();
-  const mk = (chat, id, ts) => ({ id, chatID: chat, timestamp: ts, text: id, type: 'TEXT' });
-  const state = {
-    chats: [
-      { id: 'A', title: 'a', accountID: 'matrix', lastActivity: T1 },
-      { id: 'B', title: 'b', accountID: 'matrix', lastActivity: T1 },
-    ],
-    msgs: { A: [mk('A', 'a-new', T1)], B: [mk('B', 'b-new', T1)] },
+    chats: [{ id: 'A', title: 'a', accountID: 'matrix' }, { id: 'B', title: 'b', accountID: 'matrix' }],
+    msgs: { A: [mk('A', 'a-old', T0)], B: [mk('B', 'b-old', T0)] },
   };
   stubBeeper(state);
   const stub = global.fetch;
@@ -696,15 +546,12 @@ test('pollMessages seed (fetch failure): a 5xx on a tied chat rejects the seed �
     }
     return stub(url, ...rest);
   };
-  try {
-    await assert.rejects(() => S.pollMessages({}), /500/);
-    // "Call it again to retry": once the chat recovers, the seed is complete.
-    failB = false;
-    const seed = await S.pollMessages({});
-    assert.equal(seed.seeded, true);
-    assert.deepEqual([...S.decodeCursor(seed.cursor).ids].sort(), ['a-new', 'b-new']);
-  } finally { global.fetch = REAL_FETCH; S._resetAccountCache(); }
-});
+  const seed = await S.pollMessages({});
+  assert.equal(seed.seeded, true);
+  failB = false;
+  state.msgs.B = [mk('B', 'b-new', T1), ...state.msgs.B];
+  assert.deepEqual((await S.pollMessages({ cursor: seed.cursor })).messages.map((m) => m.id), ['b-new']);
+}));
 
 // ── bearer-token guard: accept/reject matrix over real HTTP ────────
 // Pins the accept/reject behaviour of the MCP_AUTH_TOKEN check (exact match on
@@ -818,11 +665,11 @@ test('webhook config: secret is base64-decoded (prefix optional); empty decode i
 });
 
 test('webhook config: interval default, clamp to 1000, non-numeric -> default; host hides path/query', () => {
-  assert.equal(S.webhookConfig(whEnv({})).interval, 10000);
+  assert.equal(S.webhookConfig(whEnv({})).interval, 20000);
   const c = S.webhookConfig(whEnv({ BEEPERBOX_WEBHOOK_INTERVAL_MS: '50' }));
   assert.equal(c.interval, 1000);
   assert.equal(c.notes.length, 1);
-  assert.equal(S.webhookConfig(whEnv({ BEEPERBOX_WEBHOOK_INTERVAL_MS: 'abc' })).interval, 10000);
+  assert.equal(S.webhookConfig(whEnv({ BEEPERBOX_WEBHOOK_INTERVAL_MS: 'abc' })).interval, 20000);
   assert.equal(c.host, 'https://hooks.example.com');
 });
 
@@ -1081,67 +928,13 @@ test('webhook config: secret must be canonical base64 of at least 16 bytes', () 
   assert.throws(() => S.webhookConfig({ BEEPERBOX_WEBHOOK_URL: 'http://127.0.0.1:9/x', BEEPERBOX_WEBHOOK_SECRET: 'whsec_' + enc(15) }), /at least 16 bytes/);
 });
 
-// ── outage gap: a full window that never reaches the cursor is flagged ──
-const gapMsgs = (n, startSec) => Array.from({ length: n }, (_, i) => {
-  const ts = new Date(Date.UTC(2026, 5, 15, 11, 0, startSec + n - 1 - i)).toISOString(); // newest first
-  return pm('g' + (startSec + n - 1 - i), ts);
-});
-
-test('pollMessages gaps: a full 100-message window entirely after the cursor flags the chat', async () => {
-  S._resetAccountCache();
-  const state = {
-    chats: [{ id: 'c1', title: 'one', accountID: 'matrix', lastActivity: '2026-06-15T11:05:00.000Z' }],
-    msgs: { c1: gapMsgs(100, 0) },
-  };
-  stubBeeper(state);
-  try {
-    const cur = S.encodeCursor({ ts: T1, ids: [] });
-    const r = await S.pollMessages({ cursor: cur });
-    assert.deepEqual(r.gaps, ['c1']);
-  } finally { global.fetch = REAL_FETCH; S._resetAccountCache(); }
-});
-
-test('pollMessages gaps: a window that overlaps the cursor (or is not full) has no gaps key', async () => {
-  S._resetAccountCache();
-  const full = gapMsgs(99, 1); // 99 new + 1 old = full window that reaches the cursor
-  full.push(pm('old', T0));
-  const state = {
-    chats: [{ id: 'c1', title: 'one', accountID: 'matrix', lastActivity: '2026-06-15T11:05:00.000Z' }],
-    msgs: { c1: full },
-  };
-  stubBeeper(state);
-  try {
-    const cur = S.encodeCursor({ ts: T1, ids: [] });
-    const r = await S.pollMessages({ cursor: cur });
-    assert.ok(!('gaps' in r));
-    state.msgs.c1 = gapMsgs(50, 0); // not full
-    const r2 = await S.pollMessages({ cursor: cur });
-    assert.ok(!('gaps' in r2));
-  } finally { global.fetch = REAL_FETCH; S._resetAccountCache(); }
-});
-
-test('webhookTick: gaps mark the chat possible_gap, log a WARN without text, and a gap-only chat just logs', async () => {
-  const h = whHarness({ polls: [{ cursor: 'C1', has_more: false, gaps: ['c1', 'c2'], messages: [wm('m1', 'c1', '2026-06-15T10:00:00.000Z')] }] });
-  const st = { cursor: 'C0', pending: null, failures: 0 };
-  await S.webhookTick(st, h.deps);
-  const chats = JSON.parse(h.posts[0].body).data.chats;
-  assert.equal(chats.length, 1);
-  assert.equal(chats[0].possible_gap, true);
-  assert.equal(h.logs.filter((l) => /possible gap/.test(l)).length, 2);
-  assert.ok(!h.logs.join('\n').includes('SECRET TEXT'));
-  // no gaps → no key
-  const h2 = whHarness({ polls: [{ cursor: 'C1', has_more: false, messages: [wm('m1', 'c1', '2026-06-15T10:00:00.000Z')] }] });
-  await S.webhookTick({ cursor: 'C0', pending: null, failures: 0 }, h2.deps);
-  assert.ok(!('possible_gap' in JSON.parse(h2.posts[0].body).data.chats[0]));
-});
-
 // ── webhook state: corrupt files are moved aside, never silently reseeded ──
 function whTmp() { return fs.mkdtempSync(path.join(os.tmpdir(), 'whstate-')); }
 const FRESH = { cursor: null, pending: null, failures: 0 };
 
 test('webhook state: save -> load round-trips cursor and pending; mode 0600', () => {
   const d = whTmp(); const f = path.join(d, 'sub', 'ws.json'); const logs = [];
-  const st = { cursor: S.encodeCursor({ ts: 't', ids: [] }), pending: { id: 'msg_1', body: '{"a":1}', next_cursor: S.encodeCursor({ ts: 't2', ids: ['x'] }) }, failures: 3 };
+  const st = { cursor: oldCursor(T0), pending: { id: 'msg_1', body: '{"a":1}', next_cursor: oldCursor(T1, ['x']) }, failures: 3 };
   S.saveWebhookState(f, st, (m) => logs.push(m));
   assert.deepEqual(S.loadWebhookState(f, (m) => logs.push(m)), { cursor: st.cursor, pending: st.pending, failures: 0 });
   assert.equal(fs.statSync(f).mode & 0o777, 0o600);
@@ -1168,98 +961,65 @@ for (const [name, content] of [['truncated JSON', '{"cursor":"C1","pend'], ['wro
   });
 }
 
-test('webhookTick: a gap chat with no message in the batch logs "in one chat" (no bogus network)', async () => {
-  const h = whHarness({ polls: [{ cursor: 'C1', has_more: false, gaps: ['cX'], messages: [] }] });
-  await S.webhookTick({ cursor: 'C0', pending: null, failures: 0 }, h.deps);
-  const w = h.logs.filter((l) => /possible gap/.test(l));
-  assert.equal(w.length, 1);
-  assert.match(w[0], /in one chat since/);
-  assert.equal(h.posts.length, 0);
-});
-
-// ── poll_messages lazy seed: no activity → empty-ts cursor; later polls finish the seed ──
+// ── seed on an inbox with no activity yet (the post-restart sync window) ──
 const lazyOld = (n) => Array.from({ length: n }, (_, i) => ({ id: `m${i}`, chatID: 'c1', timestamp: new Date(Date.UTC(2026, 5, 15, 10, 0, i)).toISOString(), text: 't', type: 'TEXT' })).reverse();
 const lazyTs = (i) => new Date(Date.UTC(2026, 5, 15, 10, 0, i)).toISOString();
-const emptyTs = (c) => S.decodeCursor(c).ts === '';
 
-async function lazyFlow(base) {
-  S._resetAccountCache();
+const lazyFlow = (base) => seededAt(lazyTs(200), async () => {
   const state = { chats: [{ id: 'c1', title: 'one', accountID: 'matrix' }], msgs: { c1: [] } };
   stubBeeper(state);
   const seed = await S.pollMessages({ ...base });
   assert.equal(seed.seeded, true);
   assert.deepEqual(seed.messages, []);
-  assert.ok(emptyTs(seed.cursor), 'no-activity seed yields an empty-ts cursor');
   const idle = await S.pollMessages({ ...base, cursor: seed.cursor });
   assert.equal(idle.messages.length, 0);
-  assert.equal(idle.gaps, undefined);
-  assert.ok(emptyTs(idle.cursor));
+  assert.equal(idle.cursor, seed.cursor);
   // activity + 100 old messages appear
   state.msgs.c1 = lazyOld(100);
   state.chats = [{ id: 'c1', title: 'one', accountID: 'matrix', lastActivity: lazyTs(99) }];
   const done = await S.pollMessages({ ...base, cursor: idle.cursor });
   assert.equal(done.messages.length, 0);
-  assert.equal(done.gaps, undefined);
-  assert.equal(done.seeded, true);
-  assert.ok(!emptyTs(done.cursor));
   // one genuinely new message: delivered once
   state.msgs.c1 = [{ id: 'new1', chatID: 'c1', timestamp: lazyTs(500), text: 'n', type: 'TEXT' }, ...state.msgs.c1];
-  state.chats[0].lastActivity = lazyTs(500);
   const got = await S.pollMessages({ ...base, cursor: done.cursor });
   assert.deepEqual(got.messages.map((m) => m.id), ['new1']);
   const again = await S.pollMessages({ ...base, cursor: got.cursor });
   assert.equal(again.messages.length, 0);
-}
+});
 
-test('pollMessages lazy seed (inbox, no activity): empty-ts cursor, re-seeds when activity appears, no replay, new message once', () => lazyFlow({}));
-test('pollMessages lazy seed (chat_id, no activity): empty-ts cursor, re-seeds when activity appears, no replay, new message once', () => lazyFlow({ chat_id: 'c1' }));
+test('pollMessages seed (inbox, no activity): history appearing later is not replayed, a new message arrives once', lazyFlow({}));
+test('pollMessages seed (chat_id, no activity): history appearing later is not replayed, a new message arrives once', lazyFlow({ chat_id: 'c1' }));
 
-test('pollMessages lazy seed (zero chats): seed resolves to an empty-ts cursor; polling it stays empty with no gaps', async () => {
-  S._resetAccountCache();
+test('pollMessages seed (zero chats): polling the seed cursor stays empty', seededAt(T1, async () => {
   stubBeeper({ chats: [], msgs: {} });
   const seed = await S.pollMessages({});
   assert.equal(seed.seeded, true);
-  assert.ok(emptyTs(seed.cursor));
   const r = await S.pollMessages({ cursor: seed.cursor });
   assert.equal(r.messages.length, 0);
-  assert.equal(r.gaps, undefined);
-  assert.ok(emptyTs(r.cursor));
-});
+  assert.equal(r.cursor, seed.cursor);
+}));
 
-test('pollMessages lazy seed (restart resume): a persisted empty-ts cursor string in a later call re-seeds, no replay', async () => {
-  S._resetAccountCache();
-  const persisted = Buffer.from(JSON.stringify({ ts: '', ids: [] }), 'utf8').toString('base64');
-  stubBeeper({ chats: [{ id: 'c1', title: 'one', accountID: 'matrix', lastActivity: lazyTs(99) }], msgs: { c1: lazyOld(100) } });
-  const r = await S.pollMessages({ cursor: persisted });
-  assert.equal(r.messages.length, 0);
-  assert.equal(r.gaps, undefined);
-  assert.equal(r.seeded, true);
-  assert.ok(!emptyTs(r.cursor));
-});
-
-test('webhookTick + real pollMessages: empty ticks log/POST nothing; activity appearing POSTs nothing; then 1 new message POSTs exactly it', async () => {
-  S._resetAccountCache();
+test('webhookTick + real pollMessages: empty ticks log/POST nothing; old history appearing POSTs nothing; then 1 new message POSTs exactly it', seededAt(lazyTs(200), async () => {
   const state = { chats: [{ id: 'c1', title: 'one', accountID: 'matrix' }], msgs: { c1: [] } };
   stubBeeper(state);
   const h = whHarness();
   h.deps.pollMessages = S.pollMessages;
   const st = { cursor: null, pending: null, failures: 0 };
   for (let i = 0; i < 3; i++) await S.webhookTick(st, h.deps);
-  assert.equal(h.logs.filter((l) => /seed failed/.test(l)).length, 0, h.logs.join('|'));
+  assert.deepEqual(h.logs, []);
   assert.equal(h.posts.length, 0);
   state.msgs.c1 = lazyOld(100);
   state.chats = [{ id: 'c1', title: 'one', accountID: 'matrix', lastActivity: lazyTs(99) }];
   await S.webhookTick(st, h.deps);
   assert.equal(h.posts.length, 0);
-  assert.equal(h.logs.filter((l) => /gap/.test(l)).length, 0, h.logs.join('|'));
   state.msgs.c1 = [{ id: 'new1', chatID: 'c1', timestamp: lazyTs(500), text: 'n', type: 'TEXT' }, ...state.msgs.c1];
-  state.chats[0].lastActivity = lazyTs(500);
   await S.webhookTick(st, h.deps);
   await S.webhookTick(st, h.deps);
   assert.equal(h.posts.length, 1);
   const body = JSON.parse(h.posts[0].body);
   assert.deepEqual(body.data.chats.flatMap((c) => c.message_ids), ['new1']);
-});
+  assert.deepEqual(h.logs, []);
+}));
 
 test('webhookTick: a seed-fetch failure (beeper api 503) leaves cursor null, saves nothing, POSTs nothing', async () => {
   const h = whHarness({ polls: [new Error('beeper api 503')] });
@@ -1304,7 +1064,7 @@ test('webhook state: a garbage cursor string -> WARN, moved to .corrupt-*, fresh
 
 test('webhook state: a garbage pending.next_cursor -> WARN, moved to .corrupt-*, fresh (would otherwise loop "malformed cursor" after the next 2xx)', () => {
   const d = whTmp(); const f = path.join(d, 'ws.json'); const logs = [];
-  const content = JSON.stringify({ cursor: S.encodeCursor({ ts: 't', ids: [] }), pending: { id: 'msg_1', body: '{}', next_cursor: 'garbage!' } });
+  const content = JSON.stringify({ cursor: oldCursor(T0), pending: { id: 'msg_1', body: '{}', next_cursor: 'garbage!' } });
   fs.writeFileSync(f, content);
   assert.deepEqual(S.loadWebhookState(f, (m) => logs.push(m)), FRESH);
   assert.equal(logs.length, 1);
@@ -1314,8 +1074,11 @@ test('webhook state: a garbage pending.next_cursor -> WARN, moved to .corrupt-*,
   assert.equal(fs.readFileSync(path.join(d, moved[0]), 'utf8'), content);
 });
 
-test('webhook state: legitimate pending.next_cursor values (real and empty-ts seed cursors) are still accepted', () => {
-  for (const next_cursor of [S.encodeCursor({ ts: '', ids: [] }), S.encodeCursor({ ts: '2026-01-01T00:00:00.000Z', ids: ['a', 'b'] })]) {
+// A cursor as this release makes it.
+const newCursor = Buffer.from(JSON.stringify({ auto: '00000000-0000-4000-8000-000000000000', moves: [['c1', ['a']]], ts: '2026-01-01T00:00:00.000Z' })).toString('base64');
+
+test('webhook state: legitimate pending.next_cursor values (new, old and old empty-ts) are accepted', () => {
+  for (const next_cursor of [newCursor, oldCursor(''), oldCursor('2026-01-01T00:00:00.000Z', ['a', 'b'])]) {
     const d = whTmp(); const f = path.join(d, 'ws.json'); const logs = [];
     const pending = { id: 'msg_1', body: '{}', next_cursor };
     fs.writeFileSync(f, JSON.stringify({ cursor: null, pending }));
@@ -1324,8 +1087,8 @@ test('webhook state: legitimate pending.next_cursor values (real and empty-ts se
   }
 });
 
-test('webhook state: an empty-string cursor and a real lazy-seed (empty-ts) cursor are still accepted', () => {
-  for (const cursor of ['', S.encodeCursor({ ts: '', ids: [] }), S.encodeCursor({ ts: '2026-01-01T00:00:00.000Z', ids: ['a'] })]) {
+test('webhook state: an empty-string cursor and new, old and old empty-ts cursors are accepted', () => {
+  for (const cursor of ['', newCursor, oldCursor(''), oldCursor('2026-01-01T00:00:00.000Z', ['a'])]) {
     const d = whTmp(); const f = path.join(d, 'ws.json'); const logs = [];
     fs.writeFileSync(f, JSON.stringify({ cursor, pending: null }));
     assert.deepEqual(S.loadWebhookState(f, (m) => logs.push(m)), { cursor, pending: null, failures: 0 });
@@ -1822,41 +1585,12 @@ function stubPaged(newer) {
     const body = { items: all.slice(from, from + 20), hasMore: from + 20 < all.length, oldestCursor: String(from + 20) };
     return { ok: true, status: 200, text: async () => JSON.stringify(body) };
   };
-  return { calls, cursor: S.encodeCursor({ ts: T0, ids: ['m0'] }) };
+  return { calls };
 }
 const pollPaged = async (fn) => {
   S._resetAccountCache();
   try { await fn(); } finally { global.fetch = REAL_FETCH; S._resetAccountCache(); }
 };
-
-for (const limit of [50, 10]) {
-  test(`pollMessages paging: 31 messages after the cursor are all delivered once (limit ${limit})`, () => pollPaged(async () => {
-    let { cursor } = stubPaged(31);
-    const got = [];
-    for (let i = 0; i < 10; i++) {
-      const r = await S.pollMessages({ chat_id: 'c1', cursor, limit });
-      got.push(...r.messages.map((m) => m.id));
-      cursor = r.cursor;
-      assert.equal(r.gaps, undefined);
-      if (!r.has_more) break;
-    }
-    assert.deepEqual(got, Array.from({ length: 31 }, (_, i) => `m${i + 1}`));
-  }));
-}
-
-test('pollMessages paging: more than 100 newer messages flags the chat in gaps', () => pollPaged(async () => {
-  const { cursor } = stubPaged(150);
-  const r = await S.pollMessages({ chat_id: 'c1', cursor, limit: 100 });
-  assert.deepEqual(r.gaps, ['c1']);
-  assert.equal(r.messages.length, 100);
-}));
-
-test('pollMessages paging: a burst within one page costs one /messages request', () => pollPaged(async () => {
-  const { calls, cursor } = stubPaged(5);
-  const r = await S.pollMessages({ chat_id: 'c1', cursor });
-  assert.equal(r.messages.length, 5);
-  assert.equal(calls.length, 1);
-}));
 
 test('read_chat paging: limit is honoured across pages, oldest-first; a small limit costs one request', () => pollPaged(() => withLedger(async () => {
   const { calls } = stubPaged(5); // 45 messages: m5..m-39, pages of 20
@@ -2036,8 +1770,9 @@ function logBeeper({ pageSize = 20 } = {}) {
   const unreadOf = (id) => extra.get(id)?.unreadCount || 0;
   const chatRaw = (id) => {
     const of = merges.get(id);
+    const last = (of || [id]).flatMap((x) => chats.get(x) || []).map((m) => m.timestamp).sort().at(-1);
     return {
-      id, title: id, accountID: 'matrix', unreadCount: 0, ...extra.get(id),
+      id, title: id, accountID: 'matrix', unreadCount: 0, ...(last && { lastActivity: last }), ...extra.get(id),
       ...(of && { unreadCount: of.reduce((n, x) => n + unreadOf(x), 0), merge: { chatIDs: of } }),
     };
   };
@@ -2278,7 +2013,7 @@ agentTest('agent poll: two agents are independent; a cursor of one is refused fo
 agentTest('agent poll: an old timestamp cursor, a crafted or an oversized one is refused', async () => {
   logBeeper();
   const enc = (o) => Buffer.from(JSON.stringify(o)).toString('base64');
-  await assert.rejects(poll(S.encodeCursor({ ts: T0, ids: [] })), /omit/);
+  await assert.rejects(poll(oldCursor(T0)), /omit/);
   await assert.rejects(poll('garbage'), /malformed/);
   await assert.rejects(poll(enc({ agent: 'a', moves: [['c1', 1]] })), /malformed/);
   await assert.rejects(poll(enc({ agent: 'a', moves: Array(101).fill(['c1', []]) })), /malformed/);
@@ -2391,12 +2126,25 @@ agentTest('since is set on the agent\'s first use of any kind and never moves', 
   assert.equal(JSON.parse(fs.readFileSync(S.bookmarksPath(), 'utf8')).a.since, new Date(SINCE).toISOString());
 });
 
-agentTest('without agent_name poll_messages writes no agent state and uses the timestamp cursor', async () => {
+agentTest('without agent_name poll_messages leaves a named agent\'s pointers alone', async () => {
   const b = logBeeper();
   history(b, 'c1');
-  const seed = await S.pollMessages({});
-  assert.ok(S.decodeCursor(seed.cursor).ts !== undefined);
-  assert.equal(fs.existsSync(S.bookmarksPath()), false);
+  await poll();
+  const { cursor } = await bare();
+  b.add('c1', later(1));
+  const before = JSON.stringify(states().a);
+  await drainBare(cursor);
+  assert.equal(JSON.stringify(states().a), before);
+  assert.equal((await S.callTool('get_chat', { chat_id: 'c1', agent_name: 'a' })).agent_unread_count, 1);
+});
+
+agentTest('poll without agent_name: a message without a timestamp is never delivered', async () => {
+  const b = logBeeper();
+  history(b, 'c1');
+  const { cursor } = await bare();
+  b.add('c1', later(1), { timestamp: undefined });
+  const m = b.add('c1', later(2));
+  assert.deepEqual((await drainBare(cursor)).got, [m]);
 });
 
 // ── merged chats (PRD §11.3): one pointer per member ─────────────
@@ -2698,7 +2446,7 @@ const TG = ['telegram', 'Telegram'];
 for (const [what, get] of [
   ['read_chat', () => S.callTool('read_chat', { chat_id: 'M' })],
   ['poll_messages with agent_name', async () => (await poll()).messages],
-  ['poll_messages', async () => (await S.pollMessages({ cursor: S.encodeCursor({ ts: new Date(SINCE).toISOString(), ids: [] }) })).messages],
+  ['poll_messages', async () => (await S.pollMessages({ cursor: oldCursor(new Date(SINCE).toISOString()) })).messages],
   ['search_messages', () => S.callTool('search_messages', { query: 't' })],
 ]) {
   agentTest(`message network: ${what} on a merged chat names each member's own account`, async () => {
@@ -2725,7 +2473,7 @@ agentTest('message network: an ordinary chat reads the same, with the same reque
   used();
   assert.deepEqual(nets(await S.callTool('read_chat', { chat_id: 'c1' })), [['beeper', 'Beeper']]);
   assert.deepEqual(sorted(b.calls), ['/v1/accounts', '/v1/chats/c1', '/v1/chats/c1/messages']);
-  for (const o of [{ agent_name: 'a' }, { cursor: S.encodeCursor({ ts: new Date(SINCE).toISOString(), ids: [] }) }]) {
+  for (const o of [{ agent_name: 'a' }, { cursor: oldCursor(new Date(SINCE).toISOString()) }]) {
     S._resetAccountCache();
     b.calls.length = 0;
     assert.deepEqual(nets((await S.pollMessages(o)).messages), [['beeper', 'Beeper']]);
@@ -2817,3 +2565,354 @@ for (const crashes of [false, true]) {
     }
   });
 }
+
+// ── poll_messages without agent_name (PRD §11.4): the same pointers ──
+const bare = (cursor, o = {}) => S.pollMessages({ ...(cursor ? { cursor } : {}), ...o });
+async function drainBare(cursor, o = {}) {
+  const got = [];
+  for (let i = 0; i < 200; i++) {
+    const r = await bare(cursor, o);
+    cursor = r.cursor;
+    got.push(...idsOf(r));
+    if (!r.messages.length && !r.has_more) return { got, cursor };
+  }
+  throw new Error('drain did not finish');
+}
+const states = () => JSON.parse(fs.readFileSync(S.bookmarksPath(), 'utf8'));
+const loseState = () => { fs.rmSync(S.bookmarksPath(), { force: true }); S._resetLedger(); };
+const iso = (s) => new Date(later(s)).toISOString();
+const DAY = 86400000;
+// How often a file is written while `fn` runs.
+async function writesDuring(fn) {
+  const write = fs.writeFileSync;
+  let n = 0;
+  fs.writeFileSync = (...a) => { n++; return write(...a); };
+  try { await fn(); } finally { fs.writeFileSync = write; }
+  return n;
+}
+
+agentTest('poll without agent_name: a message stamped earlier than one already delivered arrives', async () => {
+  const b = logBeeper();
+  history(b, 'c1');
+  const seed = await bare();
+  const first = b.add('c1', later(50));
+  const r = await bare(seed.cursor);
+  assert.deepEqual(idsOf(r), [first]);
+  const late = b.add('c1', later(20));
+  assert.deepEqual(idsOf(await bare(r.cursor)), [late]);
+});
+
+agentTest('poll without agent_name: 30 new with an earlier-stamped one on the newest page all arrive', async () => {
+  const b = logBeeper();
+  history(b, 'c1');
+  const seed = await bare();
+  b.add('c1', later(50));
+  const r = await bare(seed.cursor);
+  const want = [];
+  for (let i = 0; i < 29; i++) want.push(b.add('c1', later(100 + i)));
+  want.push(b.add('c1', later(20)));
+  assert.deepEqual(sorted((await drainBare(r.cursor)).got), sorted(want));
+});
+
+agentTest('poll without agent_name: the seed returns and replays nothing, a new message in the same second arrives, also after lost state', async () => {
+  const b = logBeeper();
+  history(b, 'c1');
+  history(b, 'c2');
+  for (const c of ['c1', 'c1', 'c2']) b.add(c, SINCE); // already there, in the seed's own second
+  const seed = await bare();
+  assert.deepEqual([seed.messages, seed.seeded, seed.has_more], [[], true, false]);
+  assert.deepEqual((await drainBare(seed.cursor)).got, []);
+  loseState();
+  assert.deepEqual((await drainBare(seed.cursor)).got, []);
+  const m = b.add('c1', SINCE);
+  assert.deepEqual((await drainBare(seed.cursor)).got, [m]);
+});
+
+agentTest('poll without agent_name: an idle poll returns the identical cursor and writes no file', async () => {
+  const b = logBeeper();
+  history(b, 'c1');
+  history(b, 'c2');
+  const seed = await bare();
+  b.add('c1', later(1));
+  const got = await bare(seed.cursor);
+  const settled = await bare(got.cursor); // confirms
+  assert.equal(settled.cursor, got.cursor);
+  S._setNow(() => later(3600));
+  assert.equal(await writesDuring(async () => {
+    for (let i = 0; i < 3; i++) assert.equal((await bare(got.cursor)).cursor, got.cursor);
+    assert.equal((await bare(seed.cursor, { chat_id: 'c2' })).cursor, seed.cursor);
+  }), 0);
+});
+
+agentTest('poll without agent_name: an unconfirmed batch comes again, and small pages deliver each message once', async () => {
+  const b = logBeeper();
+  history(b, 'c1');
+  history(b, 'c2');
+  const seed = await bare();
+  const want = [];
+  for (let i = 0; i < 45; i++) want.push(b.add(i % 3 ? 'c1' : 'c2', later(1 + i)));
+  const lost = await bare(seed.cursor, { limit: 7 });
+  S._resetLedger();
+  const again = await bare(seed.cursor, { limit: 7 });
+  assert.deepEqual([idsOf(lost), idsOf(again)], [want.slice(0, 7), want.slice(0, 7)]);
+  assert.equal(again.has_more, true);
+  assert.deepEqual([...idsOf(again), ...(await drainBare(again.cursor, { limit: 7 })).got], want);
+});
+
+agentTest('poll without agent_name: lost state is rebuilt from the cursor, nothing missing or repeated, no error', async () => {
+  const b = logBeeper();
+  history(b, 'c1');
+  history(b, 'c2');
+  const seed = await bare();
+  b.add('c1', later(10));
+  b.add('c2', later(20));
+  let { cursor } = await drainBare(seed.cursor);
+  // Two more batches that do not move the newest stamp: a tie with it, and an earlier one.
+  b.add('c1', later(20));
+  const tie = await bare(cursor);
+  assert.equal(tie.messages.length, 1);
+  b.add('c1', later(15));
+  const late = await bare(tie.cursor);
+  assert.equal(late.messages.length, 1);
+  loseState();
+  S._setNow(() => later(1000)); // the rebuilt state starts at the cursor's ts, not now
+  const want = [b.add('c1', later(30)), b.add('c2', later(20))];
+  assert.deepEqual(sorted((await drainBare(late.cursor)).got), sorted(want));
+  assert.equal(Object.keys(states()).length, 1, 'rebuilt under the same name');
+});
+
+agentTest('poll without agent_name: a corrupt bookmarks file does not refuse the cursor', async () => {
+  const b = logBeeper();
+  history(b, 'c1');
+  const { cursor } = await bare();
+  const m = b.add('c1', later(1));
+  fs.writeFileSync(S.bookmarksPath(), '{broken');
+  S._resetLedger();
+  assert.deepEqual((await drainBare(cursor)).got, [m]);
+});
+
+// Two messages at the old cursor's ts are already delivered (its ids), one is not.
+function oldWorld() {
+  const b = logBeeper();
+  history(b, 'c1');
+  history(b, 'c2');
+  b.add('c1', SINCE - 2500);
+  const seen = [b.add('c1', SINCE - 1500), b.add('c2', SINCE - 1500)];
+  const want = [b.add('c2', SINCE - 1500), b.add('c1', later(5))];
+  return { b, want, cur: oldCursor(new Date(SINCE - 1500).toISOString(), seen) };
+}
+
+agentTest('old timestamp cursor: ts and ids carry over; sent again it starts its own state and the batch comes again', async () => {
+  const { want, cur } = oldWorld();
+  const first = await bare(cur);
+  S._resetLedger(); // the caller crashed before saving the returned cursor
+  const again = await bare(cur);
+  assert.deepEqual([idsOf(first), idsOf(again)], [want, want]);
+  assert.equal(Object.keys(states()).length, 2);
+  assert.deepEqual((await drainBare(again.cursor)).got, []);
+  S._setNow(() => SINCE + 20 * DAY);
+  await bare(again.cursor);
+  S._setNow(() => SINCE + 31 * DAY);
+  await bare();
+  assert.equal(Object.keys(states()).length, 2, 'the spare went; the used one and the new one stay');
+});
+
+agentTest('old timestamp cursor: two consumers holding the same one each get everything', async () => {
+  const { want, cur } = oldWorld();
+  const a = await bare(cur);
+  assert.deepEqual(idsOf(a), want);
+  assert.deepEqual((await drainBare(a.cursor)).got, []); // A confirms
+  assert.deepEqual((await drainBare(cur)).got, want);
+});
+
+agentTest('old timestamp cursor: with nothing new a new cursor comes back once, then stays and writes nothing', async () => {
+  const b = logBeeper();
+  history(b, 'c1');
+  b.add('c2', SINCE - 90000);
+  const seen = [b.add('c1', SINCE - 1500), b.add('c2', SINCE - 1500)];
+  const cur = oldCursor(new Date(SINCE - 1500).toISOString(), seen);
+  const first = await bare(cur);
+  assert.deepEqual(first.messages, []);
+  assert.notEqual(first.cursor, cur);
+  assert.equal((await bare(first.cursor)).cursor, first.cursor);
+  assert.equal(await writesDuring(async () => assert.equal((await bare(first.cursor)).cursor, first.cursor)), 0);
+  loseState();
+  assert.deepEqual((await drainBare(first.cursor)).got, [], 'the old ids are still in the cursor');
+});
+
+agentTest('old timestamp cursor: after lost state its ids do not come again, also when only a tie was delivered since', async () => {
+  const b = logBeeper();
+  history(b, 'c1');
+  history(b, 'c2');
+  const seen = [b.add('c1', SINCE - 1500), b.add('c2', SINCE - 1500)];
+  const tie = b.add('c2', SINCE - 1500);
+  const first = await drainBare(oldCursor(new Date(SINCE - 1500).toISOString(), seen));
+  assert.deepEqual(first.got, [tie]);
+  loseState();
+  assert.deepEqual((await drainBare(first.cursor)).got, []);
+});
+
+agentTest('old timestamp cursor with an empty ts is a first call', async () => {
+  const b = logBeeper();
+  history(b, 'c1');
+  const r = await bare(oldCursor(''));
+  assert.deepEqual([r.messages, r.seeded], [[], true]);
+  const m = b.add('c1', later(1));
+  assert.deepEqual((await drainBare(r.cursor)).got, [m]);
+});
+
+agentTest('poll without agent_name: garbage and foreign cursors are refused', async () => {
+  const b = logBeeper();
+  history(b, 'c1');
+  const named = await poll();
+  const nameless = await bare();
+  const enc = (o) => Buffer.from(JSON.stringify(o)).toString('base64');
+  for (const bad of ['garbage', enc({ ts: 'x' }), enc({ ts: 'soon', ids: [] }), named.cursor,
+    enc({ auto: 'a', moves: [], ts: iso(0) })]) {
+    await assert.rejects(bare(bad), /malformed/, bad);
+  }
+  await assert.rejects(bare(oldCursor(iso(0), Array(5000).fill('i'))), /too large/);
+  await assert.rejects(poll(nameless.cursor), /without agent_name/);
+});
+
+agentTest('poll without agent_name: a merged chat delivers each member message once', async () => {
+  const b = mergedBeeper();
+  const seed = await bare();
+  const want = [1, 2, 3, 4, 5].map((i) => b.add(i % 2 ? 'A' : 'B', later(i)));
+  const first = await bare(seed.cursor, { limit: 2 });
+  assert.deepEqual(idsOf(await bare(seed.cursor, { limit: 2 })), idsOf(first));
+  assert.deepEqual([...idsOf(first), ...(await drainBare(first.cursor, { limit: 2 })).got], want);
+});
+
+agentTest('cleanup: a generated name unused for 30 days goes; a used one and a named agent stay', async () => {
+  const b = logBeeper();
+  history(b, 'c1');
+  await poll();
+  const idle = await bare();
+  const used = await bare();
+  const names = () => Object.keys(states()).length;
+  assert.equal(names(), 3);
+  S._setNow(() => SINCE + 20 * DAY);
+  await bare(used.cursor);
+  S._setNow(() => SINCE + 31 * DAY);
+  await bare(); // a new generated name prunes
+  assert.equal(names(), 3, 'named, used and new');
+  assert.ok(states().a);
+  const m = b.add('c1', later(5));
+  assert.deepEqual((await drainBare(idle.cursor)).got, [m], 'a cleaned-up cursor still works');
+  S._setNow(() => SINCE + 400 * DAY);
+  await bare();
+  assert.ok(states().a, 'a named agent is never deleted');
+});
+
+for (const limit of [50, 10]) {
+  agentTest(`poll without agent_name paging: 31 new messages are all delivered once, in order (limit ${limit})`, async () => {
+    const b = logBeeper();
+    history(b, 'c1');
+    const { cursor } = await bare(undefined, { chat_id: 'c1' });
+    const want = [];
+    for (let i = 0; i < 31; i++) want.push(b.add('c1', later(1 + i)));
+    assert.deepEqual((await drainBare(cursor, { chat_id: 'c1', limit })).got, want);
+  });
+}
+
+agentTest('poll without agent_name paging: more than 100 new messages in one chat all arrive', async () => {
+  const b = logBeeper();
+  history(b, 'c1');
+  const { cursor } = await bare();
+  const want = [];
+  for (let i = 0; i < 250; i++) want.push(b.add('c1', later(1 + i)));
+  const first = await bare(cursor, { limit: 100 });
+  assert.ok(first.messages.length && first.messages.length <= 100);
+  assert.deepEqual([first.has_more, first.gaps], [true, undefined]);
+  assert.deepEqual((await drainBare(cursor, { limit: 100 })).got, want);
+});
+
+agentTest('poll without agent_name paging: a burst within one page costs one /messages request', async () => {
+  const b = logBeeper();
+  history(b, 'c1');
+  const { cursor } = await bare();
+  for (let i = 0; i < 5; i++) b.add('c1', later(1 + i));
+  b.calls.length = 0;
+  assert.equal((await bare(cursor)).messages.length, 5);
+  assert.equal(b.calls.filter((c) => c.includes('/messages')).length, 1);
+});
+
+// ── webhook on the pointer ───────────────────────────────────────
+function realWebhook(st, o) {
+  const h = whHarness(o);
+  h.deps.pollMessages = S.pollMessages;
+  const file = path.join(whTmp(), 'webhook-state.json');
+  fs.writeFileSync(file, JSON.stringify(st));
+  h.st = S.loadWebhookState(file, h.deps.log);
+  h.tick = () => S.webhookTick(h.st, h.deps);
+  h.sent = () => h.posts.flatMap((p) => JSON.parse(p.body).data.chats.flatMap((c) => c.message_ids));
+  return h;
+}
+
+agentTest('webhook: an old state file carries over, each new message sent once', async () => {
+  const b = logBeeper();
+  history(b, 'c1');
+  const seen = b.add('c1', SINCE - 1500);
+  const late = b.add('c1', SINCE - 1500);
+  const h = realWebhook({ cursor: oldCursor(new Date(SINCE - 1500).toISOString(), [seen]), pending: null });
+  await h.tick();
+  const m = b.add('c1', later(5));
+  await h.tick();
+  await h.tick();
+  assert.deepEqual(h.sent(), [late, m]);
+  assert.equal(h.logs.length, 0, h.logs.join('|'));
+});
+
+agentTest('webhook: an old state file with a pending batch sends it, then carries on from its old next_cursor', async () => {
+  const b = logBeeper();
+  history(b, 'c1');
+  const inBatch = b.add('c1', SINCE - 1500);
+  const after = b.add('c1', later(5));
+  const pending = { id: 'msg_old', body: JSON.stringify({ data: { chats: [{ message_ids: [inBatch] }] } }), next_cursor: oldCursor(new Date(SINCE - 1500).toISOString(), [inBatch]) };
+  const h = realWebhook({ cursor: oldCursor(iso(-100)), pending });
+  await h.tick();
+  assert.equal(h.posts[0].id, 'msg_old');
+  await h.tick();
+  await h.tick();
+  assert.deepEqual(h.sent(), [inBatch, after]);
+  assert.equal(h.logs.length, 0, h.logs.join('|'));
+});
+
+agentTest('webhook: an old state file and a poller holding the same cursor each get everything', async () => {
+  for (const webhookFirst of [true, false]) {
+    S._resetLedger();
+    fs.rmSync(S.bookmarksPath(), { force: true });
+    const { want, cur } = oldWorld();
+    const h = realWebhook({ cursor: cur, pending: null });
+    const hook = async () => { await h.tick(); await h.tick(); assert.deepEqual(h.sent(), want, `webhook first: ${webhookFirst}`); };
+    const caller = async () => assert.deepEqual((await drainBare(cur)).got, want, `webhook first: ${webhookFirst}`);
+    for (const step of webhookFirst ? [hook, caller] : [caller, hook]) await step();
+  }
+});
+
+agentTest('webhook: an idle tick on an old cursor saves once, then never again', async () => {
+  const b = logBeeper();
+  history(b, 'c1');
+  const h = realWebhook({ cursor: oldCursor(iso(-10)), pending: null });
+  await h.tick();
+  assert.equal(h.saves.length, 1);
+  await h.tick(); // confirms nothing
+  assert.equal(await writesDuring(async () => { await h.tick(); await h.tick(); }), 0);
+  assert.equal(h.saves.length, 1);
+  assert.equal(h.posts.length, 0);
+});
+
+agentTest('webhook: idle ticks with the real poll write no state', async () => {
+  const b = logBeeper();
+  history(b, 'c1');
+  const h = realWebhook({ cursor: null, pending: null });
+  await h.tick();
+  b.add('c1', later(5));
+  await h.tick();
+  await h.tick();
+  const saves = h.saves.length;
+  assert.equal(await writesDuring(async () => { await h.tick(); await h.tick(); }), 0);
+  assert.equal(h.saves.length, saves);
+  assert.equal(h.posts.length, 1);
+});

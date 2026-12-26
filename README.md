@@ -114,18 +114,18 @@ This is not a thin proxy over Beeper's API. It is 12 verbs built for an LLM to u
 | | `note_to_self` | the agent's private command channel, hidden from inbox views |
 | | `react_to_message` | an emoji reaction, visible on every network |
 | | `archive_chat` | marks a chat done (Beeper has no mark-as-read) |
-| **watch** | `poll_messages` | new messages since a cursor; restart-safe, marks nothing read in Beeper, reports `gaps`; with the optional `agent_name`, from that agent's own read pointer |
+| **watch** | `poll_messages` | new messages since a cursor; restart-safe, marks nothing read in Beeper; with the optional `agent_name`, from that agent's own read pointer |
 | **push** | webhook *(opt-in, experimental)* | beeperbox POSTs to you when messages arrive, so you don't have to poll |
 
 Each message has a `source` field: `"api"` for messages beeperbox sent, `"external"` for everything else. An agent that both sends and watches a chat can use it to skip its own messages.
 
-**Webhook.** It is off by default and doesn't change the 12 tools. When you set `BEEPERBOX_WEBHOOK_URL`, beeperbox runs its own `poll_messages` loop and saves its cursor, so it picks up where it left off after a restart. Each batch is sent as one signed Standard Webhooks POST. Delivery is at-least-once, so dedupe by message id. `ping` sends message ids and counts; `full` also sends the messages, up to 64 KiB per batch. If the receiver is down while more than 100 messages arrive in one chat, older ones can be skipped. That chat is then marked `possible_gap: true`; use `read_chat` to catch up.
+**Webhook.** It is off by default and doesn't change the 12 tools. When you set `BEEPERBOX_WEBHOOK_URL`, beeperbox runs its own `poll_messages` loop and saves its cursor, so it picks up where it left off after a restart. Each batch is sent as one signed Standard Webhooks POST. Delivery is at-least-once, so dedupe by message id. `ping` sends message ids and counts; `full` also sends the messages, up to 64 KiB per batch. Each poll makes about 100 requests to Beeper, so the default is one every 20 s; a shorter interval is your choice and costs CPU.
 
 ```sh
 BEEPERBOX_WEBHOOK_URL=https://bot.example/hook   # https, or http to loopback only
 BEEPERBOX_WEBHOOK_SECRET=whsec_...               # required unless loopback
 BEEPERBOX_WEBHOOK_MODE=ping                      # or full
-BEEPERBOX_WEBHOOK_INTERVAL_MS=10000              # floor 1000
+BEEPERBOX_WEBHOOK_INTERVAL_MS=20000              # default; floor 1000
 ```
 
 The full contract (payload, headers, state file, retries) is in [GUIDE.md → Webhook](docs/GUIDE.md#webhook-opt-in-experimental).
