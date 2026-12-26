@@ -486,7 +486,7 @@ As of Beeper Desktop 4.2.715, the endpoints are:
 If you call `/v1/*` directly instead of going through the MCP tools, you inherit the same quirks the MCP normalizers handle for you. Match these and a raw consumer behaves identically:
 
 - **`/messages` has no `limit` parameter.** `GET /v1/chats?limit=N` honours `N` (1-200, default 25), but `GET /v1/chats/{chatID}/messages` ignores `?limit=` and returns one page (20 items measured) with `hasMore` / `oldestCursor`. Page older with `?cursor=<oldestCursor>&direction=before` until you have enough, then slice to `N`, as `read_chat` does.
-- **No server-side cursor / `since=` param.** The API is request/response only. To enumerate *new* messages since a prior poll (what `poll_messages` does internally): list chats, keep those whose `lastActivity` is `>=` your high-water timestamp, page each one's messages, keep messages whose `timestamp` is **strictly after** your cursor, and **dedup same-millisecond ties by id** (track the ids seen at the high-water timestamp — this is the off-by-one hand-rolled pollers miss). Then advance your stored `(timestamp, ids@timestamp)`. Bounded by Beeper's ~20-chat live sync, same as everything else. **Prefer the `poll_messages` MCP tool** — this recipe is only for raw consumers that can't use MCP.
+- **No `since=` param.** To enumerate *new* messages since a prior poll (what `poll_messages` does internally): list chats, ask each with `?cursor=<saved>&direction=after` (timestamps are not a chat's order), keep the cursor one behind and dedup by id; a merged chat keeps one position per member. The full recipe is in [`beeperbox.context.md`](../beeperbox.context.md). Bounded by Beeper's ~20-chat live sync, same as everything else. **Prefer the `poll_messages` MCP tool** — this recipe is only for raw consumers that can't use MCP.
 - **Canonical field heuristics** (apply these to agree with the MCP `Chat`/`Message` shapes):
   - **Network** is not in the room id — resolve `chat.accountID` against `GET /v1/accounts` → `account.network`, then slug it (cache the map per session).
   - **Note-to-self** = `chat.participants.total === 1 && chat.participants.items[0].isSelf === true` (catches Beeper-native Note to self *and* each platform's saved-messages chat; `list_inbox`/`list_unread` filter these out).
@@ -506,7 +506,7 @@ beeperbox exposes 12 semantic tools over Model Context Protocol on two interchan
 | `list_accounts` | — | Array of accounts with `network` slug + `network_label` | Discover which platforms are reachable at session start |
 | `list_inbox` | — | Array of `Chat` | Triage: what's happening right now |
 | `list_unread` | — | Array of `Chat` (unread only) | "What needs my attention?" — primary inbox check. With the optional `agent_name`, a chat can be listed with agent_unread_count 0 (the human has not read it in Beeper, but you have). `marked_unread` is Beeper's flag for the human and stays set until the human opens the chat, even if the agent has read or answered it; `agent_unread_count` is the agent's own count. |
-| `poll_messages` | — | `{cursor, messages: Message[], has_more}` | Watch loop: "what's new since I last looked?" — passive, restart-resumable, echo-guarded |
+| `poll_messages` | — | `{cursor, messages: Message[], has_more, failed_chats?}` | Watch loop: "what's new since I last looked?" — passive, restart-resumable, echo-guarded |
 | `get_chat` | `chat_id` | `Chat` | Refresh one chat's state before replying |
 | `read_chat` | `chat_id` | Array of `Message` (oldest first) | Pull conversation context for the LLM to reason about (with the optional `agent_name`, moves that agent's read pointer up to the newest message, even if `limit` is smaller than the unread count; pass `limit >= agent_unread_count` to see all of it) |
 | `search_messages` | `query` | Array of `Message` | Follow-up lookups, historical context, "what did X say about Y" |
@@ -518,7 +518,7 @@ beeperbox exposes 12 semantic tools over Model Context Protocol on two interchan
 
 #### `poll_messages` — the watch loop
 
-A passive new-messages-since-cursor feed; the right tool for an agent that wants to *react* to incoming messages instead of repeatedly diffing `list_inbox` by hand. It never marks anything read in Beeper or archives. Without the optional `agent_name` it is **read-only**, and the first call (omit `cursor`) **seeds** from now and returns `{cursor, messages: [], seeded: true}` (existing messages at the high-water timestamp are marked seen, so none are redelivered; a new message in that same second is still delivered, except one arriving while the seed call itself is running, which counts as already there, consistent with "from now"; a seed can fail if Beeper errors while it reads the newest chats, so call it again to retry; if the inbox has no activity yet — e.g. right after a Beeper restart, before chats have synced — the seed returns an empty cursor, and each later poll with it finishes the seed, returning no messages and `seeded: true`, so just keep polling); pass the cursor back each subsequent call to get only newer messages plus a fresh cursor. The cursor is opaque and **restart-resumable** — persist it after handling the batch and resume across restarts. Without `agent_name`, same-millisecond messages are deduplicated by id, but it compares timestamps: a message stamped earlier than one already delivered can be skipped, and so can messages behind an older out-of-order one in a long chat. The webhook has the same limits. `has_more: true` means more is immediately fetchable — keep polling until it's `false`, then sleep. (Residual: beeperbox reads up to the newest 100 messages per chat per poll, so a chat with more than 100 new messages between two polls is flagged: the response carries `gaps: [chat_id, …]` (absent otherwise) — those chats may have skipped their oldest new messages; poll frequently enough, or backfill them with `read_chat`.) Includes the account's own messages on purpose; branch on each message's **`source`** field (`"api"` = sent by this beeperbox, skip it; `"external"` = everything else including the owner's own Note-to-self commands) rather than `sender.is_self`, which can't tell the agent's API sends from the human's own typing. With the optional `agent_name`, the feed uses that agent's own read pointer (shared with `read_chat` and `agent_unread_count`): it saves that pointer, so it is not read-only; out-of-order messages are not skipped, there are no `gaps`, and a batch counts as read only when you pass its cursor back, so it comes again after a crash. The first call can return messages if another call already used the name. Messages from before the agent's first use are never delivered. It costs about 100 requests per poll, so poll less often; see `beeperbox.context.md` for the details and limits. The poll interval is yours — beeperbox provides the *ability* to watch, not a *policy* about cadence.
+A passive new-messages-since-cursor feed; the right tool for an agent that wants to *react* to incoming messages instead of repeatedly diffing `list_inbox` by hand. It never marks anything read in Beeper or archives. The first call (omit `cursor`) **seeds** from now and returns `{cursor, messages: [], seeded: true}`; pass the cursor back on each later call to get what has arrived since, plus a fresh cursor (the same one when there is nothing new, except on the first poll with a cursor from 0.12.0 or earlier). A batch counts as read only when you pass its cursor back, so it comes again after a crash; the cursor is **restart-resumable**, so persist it after handling the batch. `has_more: true` means more is immediately fetchable — keep polling until it's `false`, then sleep. Includes the account's own messages on purpose; branch on each message's **`source`** field (`"api"` = sent by this beeperbox, skip it; `"external"` = everything else including the owner's own Note-to-self commands) rather than `sender.is_self`, which can't tell the agent's API sends from the human's own typing. Without `agent_name` the read state is kept under a generated name carried in the cursor; if it is lost or unused for 30 days it is rebuilt from the cursor. With the optional `agent_name`, the feed uses that agent's own read pointer (shared with `read_chat` and `agent_unread_count`), the first call can return messages if another call already used the name, and messages from before the agent's first use are never delivered. Each poll makes about 100 requests to Beeper, with or without `agent_name`. Every 20 s is a good interval; shorter is your choice and costs CPU (measured on a desktop at every 3 s: about 25% of one core on top of idle). A merged chat costs one request per member. `failed_chats` (only present when not empty) lists chat ids Beeper could not return: their messages come on a later poll, and if every chat fails the call returns an error. See `beeperbox.context.md` for the details and limits. The poll interval is yours — beeperbox provides the *ability* to watch, not a *policy* about cadence.
 
 #### `download_asset` — reach an attachment's bytes (MCP-only)
 
@@ -537,6 +537,11 @@ Chat:
   last_message_at  ISO 8601 timestamp of the most recent activity
   unread_count     integer
   marked_unread    boolean (manually flagged unread; list_unread includes these)
+  merged_chat_ids  only on a merged chat (one person's chats grouped by Beeper): the member chat ids. A listed id can be
+                   a chat that isn't on this device (get_chat on it fails with a 404)
+  merged_into_chat_id   only on a member of a merged chat: the merged chat's id. list_inbox / list_unread show the merged
+                   chat instead of its members, so you see this on get_chat with a member id (e.g. the chat_id
+                   send_message returns, or one on a message in a merged chat). Both fields need Beeper 4.3.104 or later
   agent_unread_count    integer (get_chat / list_unread, only when you pass agent_name): YOUR unread count, independent of the
                         human's Beeper read state. Opt-in: agent_name is an optional argument of list_unread / get_chat / read_chat /
                         poll_messages.
@@ -544,13 +549,13 @@ Chat:
                         poll_messages batch once you pass its cursor back; send_message, the webhook and list_* never do.
                         While you have no pointer for a chat it is Beeper's unread_count. Reactions and messages from before
                         the agent's first use don't count. One pointer per agent and chat, in agent-bookmarks.json beside
-                        sent-ledger.json.
+                        sent-ledger.json. A merged chat has one per member chat instead; its count is their sum.
   agent_unread_capped   true only when agent_unread_count is a lower bound (more than 100 messages since your bookmark)
 
 Message:
   id               stable message identifier
   chat_id          the chat this message belongs to (always present, no second lookup)
-  network          machine slug (same as Chat)
+  network          machine slug of the message's own account (in a merged chat it can differ from the chat's)
   network_label    human name (same as Chat)
   sender           { id, name, is_self }   # is_self = sent by my account from ANY client
   text             message body (or "[MEDIA]" / "[non-text]" for non-text types)
@@ -607,7 +612,7 @@ EOF
   "mcpServers": {
     "beeperbox": {
       "command": "docker",
-      "args": ["exec", "-i", "-e", "XDG_CONFIG_HOME=/root/.config/beeperbox-stdio", "beeperbox", "node", "/opt/mcp/server.js", "--stdio"]
+      "args": ["exec", "-i", "beeperbox", "node", "/opt/mcp/server.js", "--stdio"]
     }
   }
 }
@@ -615,7 +620,7 @@ EOF
 
 The client spawns a fresh server process per session; stdio becomes the protocol channel and the MCP server inherits the container's `BEEPER_TOKEN` env automatically.
 
-Each beeperbox process needs its own config dir: the sent-ledger (echo-guard), agent bookmarks and webhook state are per process, and two processes on one dir lose entries. The `-e XDG_CONFIG_HOME=…` above keeps the stdio process apart from the container's HTTP server (inside the persisted volume); give each further stdio client running at the same time its own name, and if you set `BEEPERBOX_SENT_LEDGER`, override that per process too, since it wins over `XDG_CONFIG_HOME`. A process does not see sends made through another one: the HTTP server, and so its webhook, reports a message sent over stdio as `source: "external"`.
+A stdio process can share the config dir with the HTTP server and with other stdio processes: each reads the sent-ledger and agent bookmarks again after another has changed them, so the webhook recognises a reply sent over stdio. Two writes at the very same moment can still lose one of them.
 
 **HTTP transport (remote agents, web, no-code tools)** — point your client at `http://localhost:23375` (or the appropriate host/IP if you've tunneled it). No configuration needed beyond the URL — the same server handles both transports out of one file.
 
@@ -630,7 +635,7 @@ curl -s -X POST http://localhost:23375 \
 
 # any tool via stdio from the host
 echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
-  | docker exec -i -e XDG_CONFIG_HOME=/root/.config/beeperbox-stdio beeperbox node /opt/mcp/server.js --stdio
+  | docker exec -i beeperbox node /opt/mcp/server.js --stdio
 ```
 
 ---
@@ -643,13 +648,13 @@ If you'd rather be woken than poll, set `BEEPERBOX_WEBHOOK_URL`. beeperbox then 
 |---|---|---|
 | `BEEPERBOX_WEBHOOK_URL` | unset | Target. `https://`, or `http://` only for `127.0.0.1` / `::1` / `localhost`; no `user:pass@` credentials. Bad value = startup error. |
 | `BEEPERBOX_WEBHOOK_SECRET` | — | Standard Webhooks secret (`whsec_<base64>`). Required for non-loopback URLs. |
-| `BEEPERBOX_WEBHOOK_INTERVAL_MS` | `10000` | Poll cadence; values under `1000` are raised to `1000`. |
+| `BEEPERBOX_WEBHOOK_INTERVAL_MS` | `20000` | Poll cadence; values under `1000` are raised to `1000`. Shorter costs CPU, see below. |
 | `BEEPERBOX_WEBHOOK_MODE` | `ping` | `ping` or `full`. |
 | `BEEPERBOX_WEBHOOK_STATE` | `<ledger dir>/webhook-state.json` | State file override. |
 
 **Payload.** `{"type":"messages.new","timestamp":"…","data":{"chats":[{"chat_id","network","count","latest_at","message_ids":[…]}]}}`. In `ping` mode no text, attachments or sender data leaves beeperbox — pull what you need with `read_chat` / `poll_messages`. `full` adds `data.messages` (the normalized `Message` objects); it falls back to the ping shape (`messages_omitted: true`) when a batch would exceed 64 KiB. Messages with `source:"api"` (beeperbox's own sends) never trigger it.
 
-**Delivery.** At-least-once. The batch is saved before it is sent and the cursor advances only on a 2xx; anything else (non-2xx, redirect, timeout) retries the same `webhook-id` with exponential backoff capped at 5 minutes. Dedupe by message id on the receiver. If a poll has more waiting, the next one runs immediately. **Limit:** polling pauses while a batch is pending, so if the receiver is unreachable while more than 100 new messages arrive in one chat, the older ones can be skipped (beeperbox reads only the newest 100 per chat per poll). The next ping flags that chat with `possible_gap: true` and a warning is logged; catch up with `read_chat`. If `webhook-state.json` is corrupt (truncated, malformed, empty, wrong shape, or a `cursor` / `pending.next_cursor` that is not a decodable cursor), it is moved aside to `webhook-state.json.corrupt-<ms>` with a warning and the webhook reseeds from now — any batch that was pending in it is lost. A file that cannot be read at all (e.g. permissions) is likewise moved aside, to `webhook-state.json.unreadable-<ms>`, with a warning, and the webhook reseeds. Log lines worth knowing: after 3 consecutive 401/403 responses it logs once `<host> rejected 3 deliveries in a row (HTTP <status>) — check BEEPERBOX_WEBHOOK_SECRET and BEEPERBOX_WEBHOOK_URL; still retrying` (re-armed by a 2xx); while Beeper's API is unreachable it logs `waiting for Beeper API (<cause>)` once, then `Beeper API reachable` on recovery.
+**Delivery.** At-least-once. The batch is saved before it is sent and the cursor advances only on a 2xx; anything else (non-2xx, redirect, timeout) retries the same `webhook-id` with exponential backoff capped at 5 minutes. Dedupe by message id on the receiver. If a poll has more waiting, the next one runs immediately. Polling pauses while a batch is pending; what arrives meanwhile comes afterwards. Each poll makes about 100 requests to Beeper, with or without `agent_name`. Every 20 s is a good interval; shorter is your choice and costs CPU (measured on a desktop at every 3 s: about 25% of one core on top of idle). If `webhook-state.json` is corrupt (truncated, malformed, empty, wrong shape, or a `cursor` / `pending.next_cursor` that is not a decodable cursor), it is moved aside to `webhook-state.json.corrupt-<ms>` with a warning and the webhook reseeds from now — any batch that was pending in it is lost. A file that cannot be read at all (e.g. permissions) is likewise moved aside, to `webhook-state.json.unreadable-<ms>`, with a warning, and the webhook reseeds. Log lines worth knowing: after 3 consecutive 401/403 responses it logs once `<host> rejected 3 deliveries in a row (HTTP <status>) — check BEEPERBOX_WEBHOOK_SECRET and BEEPERBOX_WEBHOOK_URL; still retrying` (re-armed by a 2xx); while Beeper's API is unreachable it logs `waiting for Beeper API (<cause>)` once, then `Beeper API reachable` on recovery.
 
 **Signing.** With a secret, each request carries `webhook-id`, `webhook-timestamp` (fresh per attempt) and `webhook-signature: v1,<base64 HMAC-SHA256(key, "id.timestamp.body")>`. Redirects are never followed. The log shows only scheme and host, never the path or query.
 
@@ -693,7 +698,7 @@ On boot it logs a one-line reachability verdict so a bad token or unreachable Be
 }
 ```
 
-Each beeperbox process needs its own config dir, so if two clients run `npx beeperbox` on one host, set a different `XDG_CONFIG_HOME` for each.
+Several `npx beeperbox --stdio` clients on one host can share the config dir.
 
 **Env contract** (all optional except `BEEPER_TOKEN`):
 

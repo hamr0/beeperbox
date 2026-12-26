@@ -224,7 +224,10 @@ async function beeperFetch(path, opts = {}) {
   }
   try {
     const r = await fetch(`${BEEPER_API}${path}`, init);
-    if (!r.ok) throw rpcError(-32001, `beeper api ${r.status}: ${(await r.text()).slice(0, 200)}`);
+    if (!r.ok) {
+      // httpStatus is for callers here only: clients see the code and message.
+      throw Object.assign(rpcError(-32001, `beeper api ${r.status}: ${(await r.text()).slice(0, 200)}`), { httpStatus: r.status });
+    }
     // Binary mode (opts.raw): return the bytes + content-type instead of
     // parsing JSON — used by download_asset to serve attachment bytes. Enforce
     // the byte cap twice: the Content-Length header (reject before buffering a
@@ -428,12 +431,14 @@ function normalizeAttachments(raw) {
   }));
 }
 
-function normalizeMessage(raw, chat) {
+function normalizeMessage(raw, chat, accounts) {
+  // The message's own account: a merged chat's members can be on other networks.
+  const from = accounts[raw.accountID] || chat;
   return {
     id: String(raw.id),
     chat_id: raw.chatID || chat?.id || null,
-    network: chat?.network || 'unknown',
-    network_label: chat?.network_label || 'Unknown',
+    network: from?.network || 'unknown',
+    network_label: from?.network_label || 'Unknown',
     sender: {
       id: raw.senderID || null,
       name: raw.senderName || null,
@@ -462,6 +467,7 @@ function normalizeChat(raw, accounts) {
   // Catches Beeper's native Note-to-self AND each platform's saved-messages
   // chat (Telegram "Saved Messages", WhatsApp "Send to yourself", etc.).
   const isNoteToSelf = raw.participants?.total === 1 && participants[0]?.isSelf === true;
+  const members = mergedMembers(raw);
   return {
     id: raw.id,
     title: raw.title || '(untitled)',
@@ -472,87 +478,62 @@ function normalizeChat(raw, accounts) {
     last_message_at: raw.lastActivity || null,
     unread_count: raw.unreadCount || 0,
     marked_unread: raw.isMarkedUnread === true,
+    // Only on a merged chat / on a member of one; absent everywhere else.
+    ...(members && { merged_chat_ids: members }),
+    ...(raw.mergedIntoChatID && { merged_into_chat_id: raw.mergedIntoChatID }),
   };
 }
 
-// ─── poll cursor (pure, stateless, restart-resumable) ─────────────
-// The cursor is an opaque base64 of {ts, ids}: ts is the high-water
-// message timestamp delivered so far, ids are the message ids seen at
-// EXACTLY that ts. A message is "after" the cursor iff its ts is
-// strictly greater, OR equal-ts but its id was not already in `ids`.
-// The {ids} half is what makes same-millisecond messages dedup
-// correctly instead of one silently swallowing the other — the exact
-// seed/poll/dedup bug-class this primitive exists to retire. The caller
-// persists the opaque string and passes it back; because no state lives
-// server-side, resuming after a process/container restart is automatic.
+// ─── poll cursor (no agent_name) ──────────────────────────────────
+// Base64 JSON {auto, moves, ts}: `auto` names the read state kept for this
+// caller (see agent bookmarks), `moves` confirms the delivered ids as in an
+// agent cursor, and `ts` is the stamp of the newest message delivered, from
+// which the state is rebuilt if it is gone. Releases up to v0.12.0 sent
+// {ts, ids}; those still decode, and an empty ts there means "not seeded".
 
-function encodeCursor(state) {
-  return Buffer
-    .from(JSON.stringify({ ts: state.ts || '', ids: state.ids || [] }), 'utf8')
-    .toString('base64');
+// Bound on the ids a cursor carries; anything beyond is crafted or corrupt.
+const CURSOR_IDS_MAX = 4096;
+const CURSOR_MOVES_MAX = 100;
+// A generated name. The form is checked so a cursor cannot name anything else.
+const GENERATED_NAME = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+// moves: [[chat_id, delivered ids]] (in a merged chat, one per member).
+function validMoves(moves) {
+  const isMove = (m) => Array.isArray(m) && typeof m[0] === 'string'
+    && Array.isArray(m[1]) && m[1].every((id) => typeof id === 'string');
+  return Array.isArray(moves) && moves.length <= CURSOR_MOVES_MAX && moves.every(isMove)
+    && moves.reduce((n, m) => n + m[1].length, 0) <= CURSOR_IDS_MAX;
 }
 
-// A legitimate cursor only ever carries the ids sharing one high-water
-// millisecond — at most a single poll page (≤100). Anything beyond this is a
-// crafted/corrupt cursor; reject it rather than pay O(n) per message scanning
-// `cur.ids.includes(...)` on attacker-chosen length.
-const CURSOR_IDS_MAX = 4096;
-
+// → null (first call) or { name, moves, ts, known, old }; `known` are the ids of
+// an old cursor, which belong to no particular chat.
 function decodeCursor(cursor) {
-  if (!cursor) return null; // absent → seed mode (start from now)
+  if (!cursor) return null;
+  const bad = () => rpcError(-32602, 'poll_messages: malformed cursor — pass back the exact cursor string from the previous response, or omit it to re-seed from now');
   let s;
-  try {
-    s = JSON.parse(Buffer.from(String(cursor), 'base64').toString('utf8'));
-  } catch {
-    s = undefined;
+  try { s = JSON.parse(Buffer.from(String(cursor), 'base64').toString('utf8')); } catch { throw bad(); }
+  if (!s || typeof s.ts !== 'string') throw bad();
+  if (s.auto !== undefined) {
+    if (typeof s.auto !== 'string' || !GENERATED_NAME.test(s.auto) || !validMoves(s.moves) || !Number.isFinite(Date.parse(s.ts))) throw bad();
+    return { name: s.auto, moves: s.moves, ts: s.ts, known: [], old: false };
   }
-  if (!s || typeof s.ts !== 'string' || !Array.isArray(s.ids)) {
-    throw rpcError(-32602, 'poll_messages: malformed cursor — pass back the exact cursor string from the previous response, or omit it to re-seed from now');
-  }
+  if (!Array.isArray(s.ids)) throw bad();
   if (s.ids.length > CURSOR_IDS_MAX) {
     throw rpcError(-32602, `poll_messages: cursor too large (${s.ids.length} ids) — it was not produced by this server; omit the cursor to re-seed`);
   }
-  return { ts: s.ts, ids: s.ids.map(String) };
+  if (!s.ts) return null;
+  if (!Number.isFinite(Date.parse(s.ts))) throw bad();
+  // A new name every time: callers can hold the very same old cursor.
+  return { name: crypto.randomUUID(), moves: [], ts: s.ts, known: s.ids.map(String), old: true };
 }
 
-// ISO-8601 timestamps (Beeper emits `...Z`) sort lexicographically, so a
-// plain string compare is also a chronological compare.
-function isAfterCursor(msg, cur) {
-  if (!cur) return true;            // defensive; seed path returns early elsewhere
-  if (!msg.timestamp) return false; // unorderable → never enters the feed (can't advance past it)
-  if (msg.timestamp > cur.ts) return true;
-  if (msg.timestamp === cur.ts) return !cur.ids.includes(String(msg.id));
-  return false;
-}
-
-// Advance the cursor over the set we actually delivered (already filtered
-// as after `prev`). New high-water ts resets the id set to that ts; more
-// messages at the existing high-water ts accumulate into it.
-function advanceCursor(prev, delivered) {
-  let ts = prev ? prev.ts : '';
-  let ids = prev ? prev.ids.slice() : [];
-  for (const m of delivered) {
-    if (!m.timestamp) continue;
-    if (m.timestamp > ts) { ts = m.timestamp; ids = [String(m.id)]; }
-    else if (m.timestamp === ts) { ids.push(String(m.id)); }
-  }
-  return { ts, ids: [...new Set(ids)] };
-}
-
-// Pure: from the union of fresh (after-cursor) messages across all scanned
-// chats, hand back the OLDEST `page` and advance the cursor over EXACTLY
-// those. Delivering oldest-first (not newest) is what makes an over-`page`
-// burst recoverable: the cursor moves forward only past what the caller
-// actually received, so the newer remainder arrives on the next poll instead
-// of being skipped. `hasMore` is true iff there is an immediately-fetchable
-// remainder — i.e. re-polling now will return more.
-function selectDelivery(fresh, cur, page) {
+// From everything new across the scanned chats, the OLDEST `page`: the rest
+// stays unconfirmed, so it comes on a later poll.
+function selectDelivery(fresh, page) {
   const sorted = fresh.slice().sort((a, b) =>
     a.timestamp < b.timestamp ? -1 : a.timestamp > b.timestamp ? 1
       : a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-  const hasMore = sorted.length > page;
-  const delivered = hasMore ? sorted.slice(0, page) : sorted;
-  return { delivered, next: advanceCursor(cur, delivered), hasMore };
+  return { delivered: sorted.slice(0, page), hasMore: sorted.length > page };
 }
 
 // ─── sent-message ledger (echo-guard) ─────────────────────────────
@@ -600,7 +581,39 @@ function ledgerPath() {
   return path.join(configHome, 'beeperbox', 'sent-ledger.json');
 }
 
-let ledger = null; // lazily loaded array of { chat_id, addressed_chat_id?, sent_ids[], resolved, text_hash, client_tag, ts }
+// ─── stores two processes may share ───────────────────────────────
+// The HTTP server and a --stdio process can use one config dir. So every access
+// goes through readStore, which parses the file again only when it changed since
+// this process last read or wrote it, and a change is read, mutate, write with no
+// await in between. No lock: two writes within the same moment can lose one.
+const ledgerStore = { data: null, stamp: null };
+const bookmarkStore = { data: null, stamp: null };
+
+// A rename over a file changes this. Errors (ENOENT…) are stamps too.
+function fileStamp(file) {
+  try {
+    const s = fs.statSync(file, { bigint: true });
+    return `${s.ino}:${s.size}:${s.mtimeNs}`;
+  } catch (e) { return e.code; }
+}
+
+function readStore(store, file, load) {
+  const stamp = fileStamp(file);
+  if (`${file} ${stamp}` !== store.stamp) {
+    store.data = load(file);
+    // load may have moved a bad file aside; without this the next access would
+    // load again and drop what could not be written since.
+    store.stamp = `${file} ${fileStamp(file) === 'ENOENT' ? 'ENOENT' : stamp}`;
+  }
+  return store.data;
+}
+
+// Throws like writeJsonAtomic.
+function writeStore(store, file) {
+  store.stamp = `${file} ${writeJsonAtomic(file, store.data)}`;
+}
+
+// array of { chat_id, addressed_chat_id?, sent_ids[], resolved, text_hash, client_tag, ts }
 
 function textHash(text) {
   return crypto.createHash('sha256')
@@ -609,14 +622,16 @@ function textHash(text) {
     .slice(0, 16);
 }
 
-function loadLedger() {
-  if (ledger) return ledger;
-  ledger = [];
+function readLedgerFile(file) {
   try {
-    const arr = JSON.parse(fs.readFileSync(ledgerPath(), 'utf8'));
-    if (Array.isArray(arr)) ledger = arr.slice(-LEDGER_MAX);
+    const arr = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (Array.isArray(arr)) return arr.slice(-LEDGER_MAX);
   } catch { /* best-effort: no ledger yet, unreadable, or bad json → start empty */ }
-  return ledger;
+  return [];
+}
+
+function loadLedger() {
+  return readStore(ledgerStore, ledgerPath(), readLedgerFile);
 }
 
 let ledgerPersistWarned = false;
@@ -624,7 +639,7 @@ function persistLedger() {
   try {
     // writeJsonAtomic creates the per-user XDG dir (absent on a fresh host) and
     // renames a tmp file into place, so a crash mid-write can't truncate the ledger.
-    writeJsonAtomic(ledgerPath(), ledger.slice(-LEDGER_MAX));
+    writeStore(ledgerStore, ledgerPath());
   } catch (e) {
     // Swallow — a degraded echo-guard must never take down a send. Warn once.
     if (!ledgerPersistWarned) {
@@ -635,7 +650,6 @@ function persistLedger() {
 }
 
 function recordSent({ chat_id, addressed_chat_id, sent_id, text, client_tag }) {
-  loadLedger();
   const entry = {
     chat_id,
     // Carries every id this send is known by — the pendingMessageID now, the
@@ -649,10 +663,14 @@ function recordSent({ chat_id, addressed_chat_id, sent_id, text, client_tag }) {
   };
   // Merged chat: the send returns a child id, a read-back may carry either.
   if (addressed_chat_id && addressed_chat_id !== chat_id) entry.addressed_chat_id = addressed_chat_id;
-  ledger.push(entry);
-  if (ledger.length > LEDGER_MAX) ledger = ledger.slice(-LEDGER_MAX);
+  appendToLedger(loadLedger(), entry);
   persistLedger();
   return entry; // so the caller can attach the resolved id (addResolvedId)
+}
+
+function appendToLedger(entries, entry) {
+  entries.push(entry);
+  if (entries.length > LEDGER_MAX) entries.splice(0, entries.length - LEDGER_MAX);
 }
 
 // Attach the resolved final bridge id to a ledger entry and mark it exact-id
@@ -660,9 +678,14 @@ function recordSent({ chat_id, addressed_chat_id, sent_id, text, client_tag }) {
 function addResolvedId(entry, finalID) {
   if (!entry || !finalID) return;
   const s = String(finalID);
-  if (!entry.sent_ids) entry.sent_ids = [];
-  if (!entry.sent_ids.includes(s)) entry.sent_ids.push(s);
-  entry.resolved = true;
+  // The ledger may have been read again since recordSent returned `entry`: change
+  // the one in it now, and put ours back if another process's write dropped it.
+  const entries = loadLedger();
+  let now = entries.find((e) => e.ts === entry.ts && e.chat_id === entry.chat_id && e.sent_ids?.[0] === entry.sent_ids?.[0]);
+  if (!now) appendToLedger(entries, now = entry);
+  if (!now.sent_ids) now.sent_ids = [];
+  if (!now.sent_ids.includes(s)) now.sent_ids.push(s);
+  now.resolved = true;
   persistLedger();
 }
 
@@ -763,7 +786,7 @@ const TOOLS = [
   },
   {
     name: 'get_chat',
-    description: 'Fetch metadata for one specific chat by ID. Returns the same Chat schema as list_inbox so the caller does not need to learn a second shape. Use this when you have a chat ID from a previous call (e.g. from list_inbox or search_messages) and need its current state — most often to check unread_count, last_message_at, or title before replying. unread_count is Beeper\'s own unread state. Opt-in: pass agent_name to also get agent_unread_count, counted from your own read pointer (messages from others, reactions excluded, since your own read_chat or confirmed poll_messages; the human reading does not change it); until one of those has set your pointer for the chat it shows Beeper\'s unread count. agent_unread_capped:true means the count is a lower bound.',
+    description: 'Fetch metadata for one specific chat by ID. Returns the same Chat schema as list_inbox so the caller does not need to learn a second shape. Use this when you have a chat ID from a previous call (e.g. from list_inbox or search_messages) and need its current state — most often to check unread_count, last_message_at, or title before replying. unread_count is Beeper\'s own unread state. Opt-in: pass agent_name to also get agent_unread_count, counted from your own read pointer (messages from others, reactions excluded, since your own read_chat or confirmed poll_messages; the human reading does not change it); until one of those has set your pointer for the chat it shows Beeper\'s unread count. agent_unread_capped:true means the count is a lower bound. A result with merged_into_chat_id is one member of a merged chat: use that id for the whole conversation.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -882,7 +905,7 @@ const TOOLS = [
   },
   {
     name: 'poll_messages',
-    description: 'Passive "what is new since I last looked?" feed — the watch primitive for a poll loop. Returns new messages across recent chats (or one chat if chat_id is given), each in the normalized Message schema, plus a cursor. Handle the messages, then save the cursor to disk and pass it back on the next call, also after a restart. It never marks anything read in Beeper, never archives, never sends. If has_more is true, poll again with the new cursor before sleeping. Includes the account\'s own messages (sender.is_self may be true) on purpose: the owner messaging themselves in Note to self is a real inbound signal. To avoid answering your own sends, branch on `source`, NOT is_self: "api" means this beeperbox sent it via send_message / note_to_self (skip these), "external" is everything else (the owner\'s own typing included). WITHOUT agent_name: read-only, no side effects. The first call (omit cursor) SEEDS: {cursor, messages: [], seeded: true}, meaning "from now"; later calls return only messages newer than the cursor. If the inbox has no activity yet, the seed cursor is empty and later polls finish the seed (no messages, seeded:true), so keep polling. `gaps` (chat ids) means more than 100 new messages arrived there and older ones may be skipped: catch up with read_chat. WITH agent_name (opt-in): follows and writes that agent\'s own read pointer. Passing a returned cursor back marks that batch read for that name; an unconfirmed batch comes again (at least once). Messages from before the name\'s first use are never delivered; the first call can return messages if the name was already used. No gaps; the first poll also starts the agent\'s own unread counts.',
+    description: 'Passive "what is new since I last looked?" feed — the watch primitive for a poll loop. Returns new messages across recent chats (or one chat if chat_id is given), each in the normalized Message schema, plus a cursor. Handle the messages, then save the cursor to disk and pass it back on the next call, also after a restart. It never marks anything read in Beeper, never archives, never sends. If has_more is true, poll again with the new cursor before sleeping. failed_chats (present only then) lists chat ids Beeper could not return: that is not "nothing new", and their messages come on a later poll. If every chat fails, the call errors instead. Includes the account\'s own messages (sender.is_self may be true) on purpose: the owner messaging themselves in Note to self is a real inbound signal. To avoid answering your own sends, branch on `source`, NOT is_self: "api" means this beeperbox sent it via send_message / note_to_self (skip these), "external" is everything else (the owner\'s own typing included). The first call (omit cursor) SEEDS: {cursor, messages: [], seeded: true}, meaning "from now"; later calls return what has arrived since. Passing a returned cursor back marks that batch read for this caller; an unconfirmed batch comes again (at least once). Each poll asks Beeper about each of the 100 most recent chats (about 100 requests, with or without agent_name): every 20 s is a good interval, shorter is your choice and costs CPU. WITHOUT agent_name: the read state is kept by the server under a generated name carried in the cursor, apart from every agent_name. If that state is lost, or unused for 30 days, it is rebuilt from the cursor, which is never refused for that. WITH agent_name (opt-in): follows and writes that agent\'s own read pointer, shared with read_chat and the unread counts. Messages from before the name\'s first use are never delivered; the first call can return messages if the name was already used.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -916,86 +939,80 @@ async function pollChats(args) {
   const raw = args.chat_id
     ? [await beeperFetch(`/v1/chats/${encodeURIComponent(args.chat_id)}`)]
     : unwrapList(await beeperFetch('/v1/chats?limit=100'), 'chats');
-  return raw.map((c) => normalizeChat(c, accounts));
+  // `pointers` is internal (for agent_name): a poll never returns these objects.
+  return { accounts, chats: raw.map((c) => ({ ...normalizeChat(c, accounts), pointers: mergedMembers(c) || [c.id] })) };
 }
 
 async function pollMessages(args) {
   if (args.agent_name) return pollAgentMessages(args);
-  const cur = decodeCursor(args.cursor); // null ⇒ seed mode
+  const cur = decodeCursor(args.cursor); // null ⇒ first call
+  const name = cur ? cur.name : crypto.randomUUID();
+  const listed = await pollChats(args);
+  // Only now, so a failed chat list leaves no half-made state behind. A state
+  // that has gone (lost, or cleaned up) starts again at the cursor's ts.
+  const created = generatedState(name, cur?.ts);
+  // An old cursor's ids name no chat: they count as read in each one.
+  if (created && cur?.known.length) confirmRead(name, listed.chats.flatMap((c) => c.pointers.map((id) => [id, cur.known])));
+  confirmRead(name, cur?.moves || []);
+
+  // A first or old-cursor call makes its state under a new name: if it fails, the
+  // caller never gets that name, so the state goes too.
+  const pollNew = async (limit) => {
+    try {
+      return await pollPointers(name, listed, limit);
+    } catch (e) {
+      if (!cur || cur.old) dropState(name);
+      throw e;
+    }
+  };
+
+  if (!cur) {
+    // Seed: what is there already counts as seen. It goes into the cursor, which
+    // confirms it on the next call, also into a rebuilt state.
+    const { moves, failed } = await pollNew(Infinity);
+    const ts = agentRecord(name).since;
+    return { cursor: encodeNamelessCursor(name, moves, ts), messages: [], has_more: false, seeded: true, ...failedChats(failed) };
+  }
+
   const page = Math.min(Math.max(args.limit || 50, 1), 100);
-  // Read up to 100 messages per chat, NOT `page`: the fetch window must
-  // exceed the delivery page so that a chat with more than `page` new
-  // messages is delivered across successive polls via the cursor, rather
-  // than the cursor jumping to the newest and stranding the older ones.
-  // /messages has no limit parameter (~20 per page), so fetchMessages follows
-  // its cursors. (Residual: a chat with more than 100 new messages between two
-  // polls is only flagged in `gaps`. Documented in the GUIDE.)
-  const fetchLimit = 100;
-  const chats = await pollChats(args);
+  const { delivered, moves, hasMore, failed } = await pollNew(page);
+  // An old cursor is replaced even with nothing to deliver: it carries no name.
+  if (!delivered.length && !cur.old) return { cursor: args.cursor, messages: [], has_more: hasMore, ...failedChats(failed) };
+  // Its ids were marked read in every chat; the new cursor keeps them per chat.
+  const confirmed = !cur.old ? cur.moves : listed.chats.flatMap((c) => c.pointers
+    .map((id) => [id, cur.known.filter((k) => getBookmark(name, id)?.ids.includes(k))])
+    .filter((m) => m[1].length));
+  let ts = cur.ts;
+  for (const m of delivered) if (Date.parse(m.timestamp) > Date.parse(ts)) ts = m.timestamp;
+  // While ts stands still, ids confirmed earlier may be stamped at or after it:
+  // keep them, or a rebuilt state would deliver them again.
+  return {
+    cursor: encodeNamelessCursor(name, ts === cur.ts ? [...confirmed, ...moves] : moves, ts),
+    messages: applyEchoTags(delivered, Date.now()),
+    has_more: hasMore,
+    ...failedChats(failed),
+  };
+}
 
-  // Seed (no cursor): return the current high-water mark and NO backlog,
-  // so the caller "starts watching from now". This is the half of the
-  // bug-class that integrators get wrong — there's now one right answer.
-  if (!cur || !cur.ts) {
-    let maxTs = '';
-    for (const c of chats) {
-      if (c.last_message_at && c.last_message_at > maxTs) maxTs = c.last_message_at;
-    }
-    // Lazy seed: an empty-ts cursor is only produced when no chat has activity
-    // (none, or none with last_message_at — typically the post-restart sync
-    // window). `!cur.ts` means "not seeded yet", so each later poll carrying it
-    // re-runs this path on the caller's own timer: no replay (it returns no
-    // messages), no error. Messages present while still unseeded count as
-    // pre-existing ("from now").
-    // Mark the existing messages AT the high-water ts as seen. Without their
-    // ids, isAfterCursor treats every same-ts message as new and the first poll
-    // replays them (an old owner command could be re-run). A genuinely new
-    // message at the same ts has a new id, so it is still delivered.
-    // (If a chat's newest message isn't in its fetched window at maxTs, its ids
-    // are simply empty — the pre-fix behavior, not a regression.)
-    const ids = [];
-    for (const c of chats) {
-      if (c.last_message_at !== maxTs) continue;
-      // max 1: just the newest page, in one request.
-      const { items: mlist } = await fetchMessages(c.id, 1);
-      for (const m of mlist.map((x) => normalizeMessage(x, c))) {
-        if (m.timestamp === maxTs) ids.push(String(m.id));
-      }
-    }
-    return { cursor: encodeCursor({ ts: maxTs, ids }), messages: [], has_more: false, seeded: true };
-  }
-
-  // Only chats whose last activity is at/after the cursor can hold new
-  // messages — skip the rest so the per-chat fan-out stays bounded.
-  const candidates = args.chat_id
-    ? chats
-    : chats.filter((c) => !c.last_message_at || c.last_message_at >= cur.ts);
-
-  const fresh = [];
-  const gaps = [];
-  for (const c of candidates) {
-    // Strictly older, so same-millisecond ties at the cursor stay in scope.
-    const { items: mlist } = await fetchMessages(c.id, fetchLimit, { reached: (p) => p.some((m) => m.timestamp && m.timestamp < cur.ts) });
-    let allAfter = mlist.length > 0;
-    for (const m of mlist.map((x) => normalizeMessage(x, c))) {
-      if (isAfterCursor(m, cur)) fresh.push(m);
-      else allAfter = false;
-    }
-    // A full window that never reaches back to the cursor: older new messages
-    // in this chat may have been skipped (paging stops at fetchLimit).
-    if (mlist.length >= fetchLimit && allAfter) gaps.push(c.id);
-  }
-
-  const { delivered, next, hasMore } = selectDelivery(fresh, cur, page);
-  const tagged = applyEchoTags(delivered, Date.now());
-  const out = { cursor: encodeCursor(next), messages: tagged, has_more: hasMore };
-  if (gaps.length) out.gaps = gaps;
-  return out;
+// One entry per chat, newest ids kept within what validMoves accepts.
+function encodeNamelessCursor(auto, moves, ts) {
+  const byChat = new Map();
+  for (const [chatID, ids] of moves) byChat.set(chatID, [...new Set([...(byChat.get(chatID) || []), ...ids])]);
+  let kept = [...byChat].slice(-CURSOR_MOVES_MAX);
+  let over = kept.reduce((n, m) => n + m[1].length, 0) - CURSOR_IDS_MAX;
+  kept = kept.map(([chatID, ids]) => {
+    const drop = Math.max(0, Math.min(over, ids.length));
+    over -= drop;
+    return [chatID, ids.slice(drop)];
+  });
+  return Buffer.from(JSON.stringify({ auto, moves: kept, ts }), 'utf8').toString('base64');
 }
 
 // ─── agent bookmarks ──────────────────────────────────────────────
-// Opt-in (agent_name): each agent's own read pointer per chat, independent of the
-// human's Beeper read marker: { agent_name: { since, chats: { chat_id: { cursor, ids } } } }.
+// Each poller's own read pointer per chat, independent of the human's Beeper
+// read marker: { agent_name: { since, chats: { chat_id: { cursor, ids } } } }.
+// The name is the caller's agent_name, or one generated for a poll without it;
+// only those carry `used`, the day of their last poll.
 // `since` is the agent's first use: anything stamped earlier is history to it. A
 // pointer is a Beeper-issued cursor ('' = none yet) plus the message ids already
 // read after it. Stored beside the sent-ledger.
@@ -1003,7 +1020,6 @@ function bookmarksPath() {
   return path.join(path.dirname(ledgerPath()), 'agent-bookmarks.json');
 }
 
-let bookmarks = null;
 let bookmarksPersistWarned = false;
 
 function bookmarksLog(m) { process.stderr.write(`[beeperbox-mcp] agent-bookmarks: ${m}\n`); }
@@ -1021,13 +1037,11 @@ const isPlainObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const isBookmark = (b) => isPlainObject(b) && typeof b.cursor === 'string'
   && Array.isArray(b.ids) && b.ids.every((id) => typeof id === 'string');
 
-function loadBookmarks() {
-  if (bookmarks) return bookmarks;
-  bookmarks = Object.create(null);
+function readBookmarksFile(file) {
+  const bookmarks = Object.create(null);
   // v0.11.0 kept sortKey positions, which cannot become cursors.
   const old = path.join(path.dirname(ledgerPath()), 'agent-positions.json');
   if (fs.existsSync(old)) bookmarksLog(`${old} is no longer used; ${moveAside(old, 'replaced')}`);
-  const file = bookmarksPath();
   let raw;
   try { raw = fs.readFileSync(file, 'utf8'); } catch (e) {
     if (e.code !== 'ENOENT') {
@@ -1039,6 +1053,7 @@ function loadBookmarks() {
   let reason = null;
   try { j = JSON.parse(raw); } catch (e) { reason = `not valid JSON (${e.message})`; }
   const isAgent = (v) => isPlainObject(v) && Number.isFinite(Date.parse(v.since))
+    && (v.used === undefined || Number.isFinite(v.used))
     && isPlainObject(v.chats) && Object.values(v.chats).every(isBookmark);
   if (!reason && !(isPlainObject(j) && Object.values(j).every(isAgent))) {
     reason = 'not {agent: {since, chats: {chat: {cursor, ids}}}}';
@@ -1047,13 +1062,17 @@ function loadBookmarks() {
     bookmarksLog(`${file} is corrupt (${reason}); ${moveAside(file, 'corrupt')}; starting empty`);
     return bookmarks;
   }
-  for (const [agent, v] of Object.entries(j)) bookmarks[agent] = { since: v.since, chats: nullProto(v.chats) };
+  for (const [agent, v] of Object.entries(j)) bookmarks[agent] = { since: v.since, used: v.used, chats: nullProto(v.chats) };
   return bookmarks;
+}
+
+function loadBookmarks() {
+  return readStore(bookmarkStore, bookmarksPath(), readBookmarksFile);
 }
 
 function saveBookmarks() {
   try {
-    writeJsonAtomic(bookmarksPath(), bookmarks);
+    writeStore(bookmarkStore, bookmarksPath());
   } catch (e) {
     // Best-effort: a bookmark that fails to persist must never fail a tool call.
     if (!bookmarksPersistWarned) {
@@ -1064,34 +1083,75 @@ function saveBookmarks() {
 }
 
 // The agent's record, created on first use: the only writer of `since` (whole
-// seconds, as some networks stamp).
-function agentRecord(agentName) {
+// seconds, as some networks stamp; a rebuilt state passes its own, exact).
+function agentRecord(agentName, since) {
   const all = loadBookmarks();
   const agent = agentKey(agentName);
   if (!all[agent]) {
-    all[agent] = { since: new Date(Math.floor(nowFn() / 1000) * 1000).toISOString(), chats: Object.create(null) };
+    all[agent] = { since: since || new Date(Math.floor(nowFn() / 1000) * 1000).toISOString(), chats: Object.create(null) };
     saveBookmarks();
   }
   return all[agent];
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const GENERATED_KEEP_MS = 30 * DAY_MS;
+
+// The state of a generated name: created if missing (true), and dropping the
+// ones unused too long. The only writer of `used`, at most once a day.
+function generatedState(name, since) {
+  const all = loadBookmarks();
+  const now = nowFn();
+  const known = all[name];
+  if (known) {
+    if (now - known.used >= DAY_MS) { known.used = now; saveBookmarks(); }
+    return false;
+  }
+  for (const [other, v] of Object.entries(all)) {
+    if (now - v.used > GENERATED_KEEP_MS) delete all[other]; // named agents have no `used`
+  }
+  agentRecord(name, since).used = now;
+  saveBookmarks();
+  return true;
+}
+
+// For a generated name no cursor carries.
+function dropState(name) {
+  delete loadBookmarks()[name];
+  saveBookmarks();
 }
 
 function getBookmark(agentName, chatID) {
   return loadBookmarks()[agentKey(agentName)]?.chats[chatID];
 }
 
-// The only writer of bookmarks.
+// A merged chat (`merge.chatIDs`) has no read pointer: Beeper keeps one per
+// member, and the merged chat's cursor cannot serve as one. So agent pointers are
+// kept under member ids. Returns those ids, or null for a chat that is not merged.
+function mergedMembers(raw) {
+  return raw.merge?.chatIDs?.length ? raw.merge.chatIDs : null;
+}
+
+// merge.chatIDs lists every membership, also chats that are not on this device
+// (404). Like Beeper, skip such a member. Ask this about merged members only.
+const notOnDevice = (e) => e.httpStatus === 404;
+
+// The only writer of a chat's pointer; whole records: agentRecord, generatedState, dropState.
 function setBookmark(agentName, chatID, { cursor, ids }) {
   agentRecord(agentName).chats[chatID] = { cursor, ids };
   saveBookmarks();
 }
 
 // Write-tmp-then-rename (mode 0600), creating the parent dir. Throws on failure;
-// each caller decides how to degrade.
+// each caller decides how to degrade. Returns the new file's stamp, taken before
+// the rename (which keeps it) so another process's write cannot slip in between.
 function writeJsonAtomic(file, obj) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(obj), { mode: 0o600 });
+  const stamp = fileStamp(tmp);
   fs.renameSync(tmp, file);
+  return stamp;
 }
 
 // A chat's messages, following Beeper's cursors until `max` are held or Beeper
@@ -1164,23 +1224,41 @@ async function agentNewMessages(chatID, agentName) {
       next = { cursor: String(r.oldestCursor), ids: items.filter((m) => !isNew(m)).map((m) => String(m.id)) };
     }
   }
-  // Not if read_chat or a confirmation moved the pointer while we were fetching.
-  if (next && getBookmark(agentName, chatID) === stored) setBookmark(agentName, chatID, next);
+  // Not if read_chat or a confirmation moved the pointer while we were fetching,
+  // here or in another process. By value: a file read again makes new objects.
+  if (next && JSON.stringify(getBookmark(agentName, chatID)) === JSON.stringify(stored)) setBookmark(agentName, chatID, next);
   return { items: items.filter(isNew), more };
 }
 
 // Agent unread for one RAW chat: what is new, minus our own and hidden
 // (reactions). No pointer yet: Beeper's own unreadCount, with no request. With
 // `previewShortcut`, no request (count 0) when the latest message is already
-// read. Returns { count, capped } or null on failure.
+// read. A merged chat is the sum of its members; one without a pointer adds its
+// own unreadCount. Returns { count, capped } or null on failure.
 async function agentUnreadFor(raw, agentName, { previewShortcut } = {}) {
   agentRecord(agentName);
-  const bookmark = getBookmark(agentName, raw.id);
-  if (!bookmark) return { count: raw.unreadCount || 0, capped: false };
-  if (previewShortcut && bookmark.ids.includes(String(raw.preview?.id))) return { count: 0, capped: false };
+  const members = mergedMembers(raw);
+  const ids = members || [raw.id];
+  if (!ids.some((id) => getBookmark(agentName, id))) return { count: raw.unreadCount || 0, capped: false };
+  // Not for a merged chat: the preview proves a read in one member only.
+  if (previewShortcut && !members && getBookmark(agentName, raw.id)?.ids.includes(String(raw.preview?.id))) return { count: 0, capped: false };
   try {
-    const { items, more } = await agentNewMessages(raw.id, agentName);
-    return { count: items.filter((m) => !m.isSender && !m.isHidden).length, capped: more };
+    let count = 0;
+    let capped = false;
+    for (const id of ids) {
+      try {
+        if (!getBookmark(agentName, id)) {
+          count += (await beeperFetch(`/v1/chats/${encodeURIComponent(id)}`)).unreadCount || 0;
+          continue;
+        }
+        const { items, more } = await agentNewMessages(id, agentName);
+        count += items.filter((m) => !m.isSender && !m.isHidden).length;
+        capped = capped || more;
+      } catch (e) {
+        if (!(members && notOnDevice(e))) throw e;
+      }
+    }
+    return { count, capped };
   } catch (e) {
     bookmarksLog(`unread count for ${raw.id} failed (${e.message})`);
     return null;
@@ -1188,9 +1266,10 @@ async function agentUnreadFor(raw, agentName, { previewShortcut } = {}) {
 }
 
 // ─── agent poll ───────────────────────────────────────────────────
-// poll_messages with agent_name. Its cursor is the confirmation: for each chat in
-// the batch, [chat_id, delivered ids]. Passing it back marks those ids read. Ids
-// are only ever added, so an old cursor cannot rewind anything.
+// poll_messages: with agent_name, or under a generated name. Its cursor is the
+// confirmation: for each chat in the batch (in a merged chat, each member),
+// [chat_id, delivered ids]. Passing it back marks those ids read. Ids are only
+// ever added, so an old cursor cannot rewind anything.
 const AGENT_POLL_PARALLEL = 4;
 
 function encodeAgentCursor(agent, moves) {
@@ -1205,10 +1284,7 @@ function decodeAgentCursor(cursor, agent) {
   if (isPlainObject(c) && typeof c.ts === 'string') {
     throw bad('this cursor is from a poll without agent_name — omit it on the first poll with agent_name');
   }
-  const isMove = (m) => Array.isArray(m) && typeof m[0] === 'string'
-    && Array.isArray(m[1]) && m[1].every((id) => typeof id === 'string');
-  if (!isPlainObject(c) || typeof c.agent !== 'string' || !Array.isArray(c.moves) || c.moves.length > 100
-    || !c.moves.every(isMove) || c.moves.reduce((n, m) => n + m[1].length, 0) > CURSOR_IDS_MAX) {
+  if (!isPlainObject(c) || typeof c.agent !== 'string' || !validMoves(c.moves)) {
     throw bad('malformed cursor — pass back the exact cursor string from the previous response, or omit it');
   }
   if (c.agent !== agent) throw bad('this cursor belongs to another agent_name');
@@ -1225,49 +1301,75 @@ async function pollAgentMessages(args) {
     throw rpcError(-32602, 'poll_messages: no saved read state for this agent_name (agent-bookmarks.json lost or not writable); omit the cursor to start from now, and use read_chat for what arrived meanwhile');
   }
   const seeding = Object.keys(agentRecord(name).chats).length === 0;
+  confirmRead(name, moves);
+  const r = await pollPointers(name, await pollChats(args), page);
+  const out = {
+    cursor: encodeAgentCursor(agent, r.moves),
+    messages: applyEchoTags(r.delivered, Date.now()),
+    has_more: r.hasMore,
+    ...failedChats(r.failed),
+  };
+  if (seeding && !r.delivered.length) out.seeded = true;
+  return out;
+}
+
+// Mark delivered ids read. Nothing is written for ids already there.
+function confirmRead(name, moves) {
   for (const [chatID, ids] of moves) {
     const b = getBookmark(name, chatID);
+    if (b && ids.every((id) => b.ids.includes(id))) continue;
     setBookmark(name, chatID, { cursor: b?.cursor || '', ids: [...new Set([...(b?.ids || []), ...ids])] });
   }
+}
 
-  const queue = await pollChats(args);
+// What is new for `name` across the listed chats: the oldest `page` of it, the
+// moves that would confirm that, whether more is waiting, and `failed`: the listed
+// chats Beeper could not return (in a merged chat, any member). Throws the first
+// error when no listed chat could be read at all.
+async function pollPointers(name, { accounts, chats }, page) {
+  // One entry per pointer: a merged chat has one per member.
+  const queue = chats.flatMap((chat) => chat.pointers.map((id) => ({ id, chat })));
   const fresh = [];
-  const listedAs = new Map(); // message → the listed chat's id
+  const pointerOf = new Map(); // message → the chat id its pointer is kept under
   let more = false;
+  const failed = new Set();
+  const answered = new Set(); // listed chats with at least one member read
+  let firstError = null;
   const worker = async () => {
-    for (let c = queue.shift(); c; c = queue.shift()) {
+    for (let q = queue.shift(); q; q = queue.shift()) {
       try {
-        const r = await agentNewMessages(c.id, name);
-        // Keyed by the listed chat: a merged chat's messages carry a child's id.
+        const r = await agentNewMessages(q.id, name);
+        answered.add(q.chat.id);
         for (const m of r.items) {
-          const msg = normalizeMessage(m, c);
-          listedAs.set(msg, c.id);
+          const msg = normalizeMessage(m, q.chat, accounts);
+          pointerOf.set(msg, q.id);
           fresh.push(msg);
         }
         more = more || r.more;
       } catch (e) {
+        if (q.id !== q.chat.id && notOnDevice(e)) continue; // an absent merged member
         // Nothing of this chat is marked read, so it comes on a later poll.
-        bookmarksLog(`poll of ${c.id} failed (${e.message})`);
+        failed.add(q.chat.id);
+        firstError = firstError || e;
+        bookmarksLog(`poll of ${q.id} failed (${e.message})`);
       }
     }
   };
   await Promise.all(Array.from({ length: AGENT_POLL_PARALLEL }, worker));
+  if (failed.size && chats.every((c) => failed.has(c.id) && !answered.has(c.id))) throw firstError;
 
-  const { delivered, hasMore } = selectDelivery(fresh, null, page);
+  const { delivered, hasMore } = selectDelivery(fresh, page);
   const next = new Map();
   for (const m of delivered) {
-    const chatID = listedAs.get(m);
+    const chatID = pointerOf.get(m);
     if (!next.has(chatID)) next.set(chatID, []);
     next.get(chatID).push(m.id);
   }
-  const out = {
-    cursor: encodeAgentCursor(agent, [...next]),
-    messages: applyEchoTags(delivered, Date.now()),
-    has_more: hasMore || more,
-  };
-  if (seeding && !delivered.length) out.seeded = true;
-  return out;
+  return { delivered, moves: [...next], hasMore: hasMore || more, failed: [...failed] };
 }
+
+// The response field: present only when some chat failed.
+const failedChats = (ids) => (ids.length ? { failed_chats: ids } : {});
 
 // Attach agent_unread_count (+ agent_unread_capped only when true) to a
 // normalized chat. Only when agent_name is given; note-to-self is excluded; a
@@ -1307,21 +1409,41 @@ async function callTool(name, args) {
     case 'read_chat': {
       if (!args.chat_id) throw rpcError(-32602, 'read_chat requires chat_id');
       const limit = Math.min(Math.max(args.limit || 20, 1), 100);
-      const [accounts, chatRaw, { items: list, first }] = await Promise.all([
+      const chatReq = beeperFetch(`/v1/chats/${encodeURIComponent(args.chat_id)}`);
+      // Merged chat with agent_name: each member's newest page, read BEFORE the
+      // returned page, so a message arriving in between stays unread.
+      const membersReq = args.agent_name && chatReq.then((raw) => Promise.all(
+        (mergedMembers(raw) || []).map(async (id) => {
+          try {
+            return [id, (await fetchMessages(id, 1)).first];
+          } catch (e) {
+            if (!notOnDevice(e)) throw e;
+            return [id]; // no page, so no pointer
+          }
+        }),
+      ));
+      const pageReq = () => fetchMessages(args.chat_id, limit);
+      const [accounts, chatRaw, { items: list, first }, members] = await Promise.all([
         getAccountMap(),
-        beeperFetch(`/v1/chats/${encodeURIComponent(args.chat_id)}`),
-        fetchMessages(args.chat_id, limit),
+        chatReq,
+        membersReq ? membersReq.then(pageReq) : pageReq(),
+        membersReq,
       ]);
       const chat = normalizeChat(chatRaw, accounts);
       // Beeper returns newest first; reverse so oldest comes first within the page
       // (more natural for an LLM building a conversation thread).
       const page = list.slice(0, limit);
-      const msgs = page.map((m) => normalizeMessage(m, chat)).reverse();
+      const msgs = page.map((m) => normalizeMessage(m, chat, accounts)).reverse();
       // Read up to the newest message, whatever the limit: bookmark one page
       // back (Beeper's own cursor) plus every id on that newest page, so a
       // same-second arrival is still after the cursor and not yet read.
-      if (args.agent_name && first?.items.length && first.oldestCursor) {
-        setBookmark(args.agent_name, args.chat_id, { cursor: String(first.oldestCursor), ids: first.items.map((m) => String(m.id)) });
+      // A merged chat does this for each member instead.
+      if (args.agent_name) {
+        for (const [id, newest] of mergedMembers(chatRaw) ? members : [[args.chat_id, first]]) {
+          if (newest?.items.length && newest.oldestCursor) {
+            setBookmark(args.agent_name, id, { cursor: String(newest.oldestCursor), ids: newest.items.map((m) => String(m.id)) });
+          }
+        }
       }
       return applyEchoTags(msgs, Date.now());
     }
@@ -1367,7 +1489,7 @@ async function callTool(name, args) {
       }
       const msgs = items.slice(0, limit).map((m) => {
         const chat = normalizedChats[m.chatID] || { network: 'unknown', network_label: 'Unknown' };
-        return normalizeMessage(m, chat);
+        return normalizeMessage(m, chat, accounts);
       });
       return applyEchoTags(msgs, Date.now());
     }
@@ -1765,7 +1887,7 @@ function webhookConfig(env) {
   if (mode !== 'ping' && mode !== 'full') throw new Error(`BEEPERBOX_WEBHOOK_MODE must be "ping" or "full" (got "${mode}")`);
   let interval = parseInt(env.BEEPERBOX_WEBHOOK_INTERVAL_MS || '', 10);
   const notes = [];
-  if (!Number.isFinite(interval)) interval = 10000;
+  if (!Number.isFinite(interval)) interval = 20000;
   else if (interval < WEBHOOK_MIN_INTERVAL_MS) {
     notes.push(`BEEPERBOX_WEBHOOK_INTERVAL_MS=${interval} is below the 1000 floor — using 1000`);
     interval = WEBHOOK_MIN_INTERVAL_MS;
@@ -1785,7 +1907,7 @@ function signWebhook(key, id, ts, body) {
 
 // Pure: envelope for one batch. Ping mode carries ids/counts only — no text,
 // attachments or sender data. Full mode adds the normalized messages.
-function buildWebhookPayload(messages, mode, now, gaps) {
+function buildWebhookPayload(messages, mode, now) {
   const byChat = new Map();
   for (const m of messages) {
     let c = byChat.get(m.chat_id);
@@ -1794,7 +1916,6 @@ function buildWebhookPayload(messages, mode, now, gaps) {
     c.message_ids.push(m.id);
     if (m.timestamp && (!c.latest_at || m.timestamp > c.latest_at)) c.latest_at = m.timestamp;
   }
-  if (gaps) for (const g of gaps) { const c = byChat.get(g); if (c) c.possible_gap = true; }
   const data = { chats: [...byChat.values()] };
   const env = { type: 'messages.new', timestamp: new Date(now).toISOString(), data };
   if (mode === 'full') {
@@ -1856,11 +1977,6 @@ async function webhookTick(st, deps) {
     }
     webhookFetchOk(st, deps);
     const msgs = r.messages.filter((m) => m.source !== 'api');
-    for (const g of r.gaps || []) {
-      const net = (r.messages.find((m) => m.chat_id === g) || {}).network;
-      const where = net ? `one ${net} chat` : 'one chat';
-      deps.log(`possible gap: >100 new messages in ${where} since the last delivery; older ones may be missing — catch up with read_chat`);
-    }
     if (msgs.length === 0) {
       if (r.cursor !== st.cursor) { // advance past skipped api messages; no write when idle
         st.cursor = r.cursor;
@@ -1870,7 +1986,7 @@ async function webhookTick(st, deps) {
     }
     st.pending = {
       id: 'msg_' + crypto.randomUUID(),
-      body: JSON.stringify(buildWebhookPayload(msgs, deps.mode, deps.now(), r.gaps)),
+      body: JSON.stringify(buildWebhookPayload(msgs, deps.mode, deps.now())),
       next_cursor: r.cursor,
     };
     deps.save(st);
@@ -2027,11 +2143,7 @@ module.exports = {
   webhookTick,
   loadWebhookState,
   saveWebhookState,
-  encodeCursor,
   decodeCursor,
-  isAfterCursor,
-  advanceCursor,
-  selectDelivery,
   pollMessages,
   textHash,
   normalizeAttachments,
@@ -2041,8 +2153,8 @@ module.exports = {
   recordSent,
   addResolvedId,
   loadLedger,
-  // test hook: drop the in-memory ledger so a test can re-load from a fresh path
-  _resetLedger: () => { ledger = null; ledgerPersistWarned = false; bookmarks = null; bookmarksPersistWarned = false; },
+  // test hook: drop the cached ledger and bookmarks so a test can re-load them from a fresh path
+  _resetStores: () => { ledgerStore.stamp = null; ledgerPersistWarned = false; bookmarkStore.stamp = null; bookmarksPersistWarned = false; },
   bookmarksPath,
   getBookmark,
   setBookmark,

@@ -128,7 +128,7 @@ The full upstream `/v1/*` API, reachable on `:23373` with `Authorization: Bearer
 A single-file, zero-dependency Node server wrapping the raw API. Two interchangeable transports in one process, selected at startup:
 
 - **HTTP** (default, always on): JSON-RPC 2.0 over POST on `:23375`. For remote agents, cross-container setups, cloud runtimes.
-- **stdio** (on demand): newline-delimited JSON-RPC over stdin/stdout (stdout reserved for protocol, logs to stderr), via `docker exec -i -e XDG_CONFIG_HOME=/root/.config/beeperbox-stdio beeperbox node /opt/mcp/server.js --stdio` (here `beeperbox` is the default container name — use your `BEEPERBOX_CONTAINER_NAME` if you overrode it for a multi-instance host). For local MCP clients (Claude Code, Cursor, Cline, Continue, bareagent).
+- **stdio** (on demand): newline-delimited JSON-RPC over stdin/stdout (stdout reserved for protocol, logs to stderr), via `docker exec -i beeperbox node /opt/mcp/server.js --stdio` (here `beeperbox` is the default container name — use your `BEEPERBOX_CONTAINER_NAME` if you overrode it for a multi-instance host). For local MCP clients (Claude Code, Cursor, Cline, Continue, bareagent).
 
 Both transports also run **standalone in lite mode** — `npx beeperbox` (HTTP) or `npx beeperbox --stdio` — against a Beeper Desktop the user supplies, with no container. It is the same file, so the tool surface and version are identical; a startup preflight (§5.3) replaces the container's healthcheck as the boot sanity check.
 
@@ -139,7 +139,7 @@ Both transports also run **standalone in lite mode** — `npx beeperbox` (HTTP) 
 | `list_accounts` | Which networks are connected (`network` slug + `network_label`) | read |
 | `list_inbox` | Top recently active chats; note-to-self filtered out | read |
 | `list_unread` | Like `list_inbox`, only chats with `unread_count > 0` or `marked_unread`; with `agent_name`, also chats unread for that agent | read |
-| `poll_messages` | Passive cursor-based "what's new since I last looked?" feed (the watch primitive); restart-resumable, echo-guarded; marks nothing read in Beeper; read-only unless `agent_name` is passed | read |
+| `poll_messages` | Passive cursor-based "what's new since I last looked?" feed (the watch primitive); restart-resumable, echo-guarded; marks nothing read in Beeper; keeps its own read pointer per chat (§11.2, §11.4) | read |
 | `get_chat` | One chat by ID (`Chat` schema) | read |
 | `read_chat` | Last N messages from a chat, oldest-first in page, each grounded with `chat_id`/`network` | read |
 | `search_messages` | Full-text across all chats, at most 20 hits; hits resolve network metadata in one round-trip | read |
@@ -159,7 +159,7 @@ Message: { id, chat_id, network, network_label, sender{id,name,is_self}, text, t
 
 Every chat and message carries both `network` (machine slug: `whatsapp`, `telegram`, …) and `network_label` (human: `"WhatsApp"`, …), normalized off `/v1/accounts` with chat-bridge-ID parsing as fallback. The **note-to-self vs inbox split** is a core design invariant: the agent's command channel must never pollute customer conversations, and customer inbox views must never surface the agent's own notes.
 
-**`poll_messages` — the watch primitive.** A passive, cursor-based new-messages-since feed so integrators stop reinventing the seed/poll/dedup loop against the raw API. It never marks anything read in Beeper, archives or sends. Without `agent_name` it is read-only: the first call seeds "from now", later calls return only messages newer than an opaque cursor the caller persists (restart-resumable, with same-millisecond id dedup). With `agent_name` it follows and writes that agent's own read pointer (§11.2). This is *ability, not policy* — beeperbox provides the mechanism; poll interval and "handled" state stay with the caller. It does **not** make beeperbox a streaming system (§3) — it's a better-shaped poll, not a push subscription.
+**`poll_messages` — the watch primitive.** A passive, cursor-based new-messages-since feed so integrators stop reinventing the seed/poll/dedup loop against the raw API. It never marks anything read in Beeper, archives or sends. The first call seeds "from now" (with an `agent_name` that another call, `read_chat` say, already used, it can return messages instead); later calls return what is new since the opaque cursor the caller persists (restart-resumable), and passing that cursor back confirms its batch. It follows and saves a read pointer per chat on Beeper's own cursors: the agent's with `agent_name` (§11.2), else one under a generated name carried in the cursor (§11.4). This is *ability, not policy* — beeperbox provides the mechanism; poll interval and "handled" state stay with the caller. It does **not** make beeperbox a streaming system (§3) — it's a better-shaped poll, not a push subscription.
 
 **`source` echo-guard.** On one Beeper account, both the owner's own typed messages and the agent's API replies are `sender.is_self === true`, so `is_self` can't stop an agent from answering its own sends. Every `Message` therefore carries `source` (`"api"` if *this* beeperbox sent it via `send_message`/`note_to_self`, else `"external"`) plus an echoed `client_tag`. The send tools record what they send to a ledger persisted in the config volume (`BEEPERBOX_SENT_LEDGER`); read-back tags the match. Match is best-effort and **unverified against a live account** (the standing CI-gate limitation); documented conservatively so a human re-typing identical text is never mis-tagged.
 
@@ -265,6 +265,15 @@ beeperbox is a single-tenant container that holds a credential (`BEEPER_TOKEN`) 
 | 0.8.1 | 2026-06-17 | Docs only: READMEs current with v0.6 → v0.8 (12-verb map, two run modes, npm-page README reshaped). |
 | 0.9.0 | 2026-06-20 | Account-sync resilience: TTL-bound account map (empty never cached), `list_accounts` surfaces backend `status`, zero-account stderr warning. |
 | 0.9.1 | 2026-09-30 | Fix blank first paint on Beeper 4.3.123 (`--use-angle=swiftshader`) + first-paint release/PR gate (amd64 + arm64); `npm@11` publish pin. |
+| 0.9.2 | 2026-09-30 | Release pipeline: pinned Beeper version, gated `:next` channel, stronger release gates, failure issues. |
+| 0.9.3 | 2026-11-23 | Docs only (npm README). |
+| 0.9.4 | 2026-11-24 | `poll_messages` seed no longer redelivers existing messages. |
+| 0.10.0 | 2026-11-24 | Opt-in outbound webhook (#41); `gaps` signal in `poll_messages`. |
+| 0.10.1 | 2026-11-25 | Docs only (README compacted). |
+| 0.10.2 | 2026-11-25 | `:latest` follows the newest gated Beeper, `:previous` rolls only on change; webhook diagnostics. |
+| 0.11.0 | 2026-12-02 | `keep_unread` on `send_message`; the agent's own unread count (#48). |
+| 0.12.0 | 2026-12-25 | Agent read state is opt-in (`agent_name`) and uses Beeper's cursors; `keep_unread` fix for merged chats. |
+| 0.13.0 | 2026-12-26 | One read pointer per member of a merged chat (#48); all polls and the webhook use Beeper's cursors; `gaps` removed; webhook default 20 s. |
 
 ---
 
@@ -276,7 +285,7 @@ Nothing is committed; beeperbox is feature-driven by real usage. Delivered from 
 - **Attachment reach — `attachments[]` + `download_asset`** *(shipped 0.7.0)* — multis needed to index files customers and the admin send (e.g. a PDF → FAQ). A normalized `Message` now surfaces each attachment's `src_url`, and `download_asset` returns the bytes (base64) through beeperbox's own `:23375` — so an MCP-only / remote deployment that doesn't publish the raw Beeper API on `:23373` can still read files. Boundary-correct: it proxies `GET /v1/assets/serve`, byte-capped to keep the JSON-RPC result bounded; it does not turn beeperbox into a file store.
 - **`poll_messages` watch primitive + `source` echo-guard** *(shipped 0.6.0)* — the first consumer-driven feature. [multis](https://github.com/hamr0/multis) was hand-rolling seed/poll/dedup against the raw API; beeperbox now exposes the cursor-based new-messages primitive and a send-origin marker natively. Boundary-correct: it adds the *ability* to watch, not a *policy* about when to poll, and it does not make beeperbox a streaming system (§3) — it's a better-shaped poll.
 
-### 11.1 In progress: unread via Beeper's per-chat cursor and per-agent bookmarks (v0.12.0)
+### 11.1 Built: unread via Beeper's per-chat cursor and per-agent bookmarks (v0.12.0)
 
 **Problem.** v0.11.0 stores the agent's unread position as a `sortKey` and compares sortKeys itself. Ranges differ per network (live: LinkedIn ~1e4–6e4, Matrix up to ~9e8, WhatsApp ~4.6e11), so a merged chat cannot hold one position, and every fix built on that (a position per member chat, fetching each member's newest message, timeouts on those fetches) was reverted on `fix/merged-unread`. Michael's #48 re-test bugs are open again. The count also asks `/messages` for 50, which Beeper ignores (~20 per page), so counts above one page come out too low.
 
@@ -296,7 +305,7 @@ no bookmark yet = Beeper's unreadCount (no request, never capped, nothing stored
 - **Bounded count.** The `after` paging stops at 100 items; more sets `agent_unread_capped: true` (same meaning as v0.11.0: the count is a lower bound).
 - **Before the agent has a pointer for the chat** (set by `read_chat` or a first `poll_messages`, §11.2). The count is Beeper's `unreadCount`, so it follows the human reading. There is no seeding from `lastReadMessageSortKey`; messages from before the agent's first use never count (§11.2).
 - **Cheap path.** In `list_unread`, a chat whose latest-message preview id is already in the bookmark's ids counts 0 with no request. Every other bookmarked chat costs a request per count. Limit: Beeper's preview can lag behind the actual messages (seen in 2 of 100 live chats), so `list_unread` can count 0 while something newer exists; `get_chat` does not take this shortcut.
-- **Merged chats** use the merged chat's own cursor; Beeper does the mixing.
+- **Merged chats** use the merged chat's own cursor. Wrong: it loses messages. Replaced by one pointer per member chat (§11.3).
 - **Storage.** The bookmarks file replaces `agent-positions.json`; the v0.11.0 file is moved aside, not converted.
 
 **Proven live (2026-12-24/25, POCs in the session scratchpad, every check with a control that can fail).** Exact set after a cursor: 10/10 (BotFather). Multi-page after an old cursor: 16/16 across Telegram, LinkedIn, WhatsApp, Matrix, plus 48 WhatsApp tie checks. Arrival order: a Telegram reply stamped earlier than our `/help` is still ordered after it (4/4). Cursor reuse after 12 min: 5/5. Cursor survives a container restart: 2 chats, exact. Late WhatsApp: a message typed with the phone offline was stamped on reconnect and returned after the bookmark.
@@ -307,7 +316,7 @@ no bookmark yet = Beeper's unreadCount (no request, never capped, nothing stored
 
 **Modules.** 1 bookmark store + `agent_name` · 2 `get_chat` / `list_unread` count via the cursor (old sortKey position code deleted) · 3 `read_chat` sets the bookmark, `send_message` stops moving it · 4 docs, CHANGELOG, release v0.12.0 (MINOR: new optional argument and changed runtime behaviour: a send no longer moves the agent's pointer, and agent read state is opt-in).
 
-### 11.2 In progress: `poll_messages` and the webhook on the same agent pointer (v0.12.0)
+### 11.2 Built with `agent_name`: `poll_messages` and the webhook on the same agent pointer (v0.12.0)
 
 **Problem.** `poll_messages` keeps its own marker, one timestamp for every chat (`{ts, ids}`), and decides what is new by comparing times. Beeper's order inside a chat is not timestamp order (live: 25 inversions across 10 of 100 chats), so two bugs follow, both proven with a stub: a message stamped earlier than the marker is never delivered, and paging stops at the first out-of-order older message, which strands newer ones without a `gaps` entry. The webhook runs the same code. §11.1 already solved "what is new for this agent in this chat" with Beeper's own cursor; `poll_messages` asks the same question.
 
@@ -340,11 +349,66 @@ no bookmark yet = Beeper's unreadCount (no request, never capped, nothing stored
 
 **Known gap.** If Beeper loads one page (20 to 25 messages) or more of old history on top of a new message before that first look (or before a brand-new chat has its pointer), that message is missed. Found by the randomized test, which now leaves this case out; a `todo` test reproduces it. Not seen on real Beeper.
 
-**Accepted.** A late message stamped before the agent's `since` is treated as history. A chat outside the first 100 is seen once a new message brings it into the list. With `agent_name` it then delivers everything since the agent's pointer there, or since its first use, like a device that was away. Without a name it delivers only what is newer than the last poll. If the saved state is lost and another call with that name runs before the next poll, what arrived in between is skipped without an error.
+**Accepted.** A late message stamped before the agent's `since` is treated as history. A chat outside the first 100 is seen once a new message brings it into the list. With `agent_name` it then delivers everything since the agent's pointer there, or since its first use, like a device that was away. Without a name it delivered only what is newer than the last poll (v0.12.0; since v0.13.0 it works as with `agent_name`, §11.4). If the saved state is lost and another call with that name runs before the next poll, what arrived in between is skipped without an error.
 
 **Out of scope.** Beeper's WebSocket (`/v1/ws`) as the source of messages: its docs say delivery is at-most-once with no replay after a disconnect. The POC may use it to check answers. Also out: a new tool, marking anything read in Beeper, resetting a pointer to a date.
 
-**Modules.** 1 `since` + `poll_messages` with `agent_name` on the pointer (built, opt-in, v0.12.0). Next release, only after the cost is measured on a Raspberry Pi: 2 callers without `agent_name` (multis): old `{ts, ids}` cursors carried over, a generated name inside the cursor · 3 webhook on the pointer · 4 delete the timestamp cursor code, docs, CHANGELOG.
+**Modules.** 1 `since` + `poll_messages` with `agent_name` on the pointer (built, opt-in, v0.12.0). The rest is in §11.4, after §11.3. One poll takes 1.44 s on a Raspberry Pi (Michael, 2026-12-25).
+
+### 11.3 Built: one agent pointer per member of a merged chat (v0.13.0)
+
+**Problem.** v0.12.0 saves one pointer on the merged chat and uses Beeper's cursor for it as if it were a normal chat's. For a merged chat Beeper returns the same value as `oldestCursor` and `newestCursor`: one position per member for each direction, and `after` reads the newest half. Saving `oldestCursor` at first look therefore skips what is new. Reproduced on 2026-12-26 with Beeper 4.3.448's own merged paging code behind a fake API, against the released server; a normal chat passed the first two as control:
+
+| Case | Merged chat |
+|---|---|
+| First batch not confirmed (agent crashed) | lost |
+| 5 new at first look, `limit: 2` | 2 delivered, 3 lost |
+| Two chats the agent has read get merged | old messages delivered again |
+| Unmerged after being read as merged | those messages delivered again |
+
+**How Beeper does it** (API spec and app code, 4.3.448). A merged chat has no read pointer. Each member keeps its own, the unread count is the sum of the members, and the app marks read per member. `GET /v1/chats` lists the merged chat and leaves its members out. Since 4.3.104 the merged chat carries `merge.chatIDs` and each member `mergedIntoChatID`.
+
+**Design.** The agent's pointer is stored under member ids, never under a merged chat's id.
+
+| Call on a merged chat | Effect |
+|---|---|
+| count (`list_unread`, `get_chat`) | sum over the members |
+| `read_chat` | moves every member's pointer |
+| `poll_messages` | asks each member after its own pointer; the confirmation names members |
+
+- A send returns the member it went through. Reading that member moves its pointer, so the merged chat's count follows. No change to `send_message`.
+- A member that is not on this device (Beeper answers 404) is skipped, as Beeper does.
+- A chat without `merge` (including Beeper before 4.3.104) works as in v0.12.0. Only merged chats cost extra requests, one per member.
+- A pointer saved on a merged chat by v0.12.0 is not converted. Cost: messages since the agent's first use can arrive once more.
+
+**Not proven.** A real merged chat (none on this account: Michael tests after release). `keep_unread` on a merged chat with real unread messages and no flag (asked in #48).
+
+**Out of scope.** `list_inbox` beyond 100 chats; choosing which member a send goes through.
+
+**Modules.** 1 pointers per member (built) · 2 merged chats visible in the `Chat` schema as `merged_chat_ids` and `merged_into_chat_id` and messages carrying their member's own network (built) · then §11.4, which would otherwise bring this bug to callers without `agent_name` and to the webhook.
+
+### 11.4 Built: callers without `agent_name` and the webhook on the pointer (v0.13.0)
+
+Replaces §11.2 modules 2 to 4. multis polls without `agent_name`, and so does the webhook, so both move together.
+
+**Cost decides the interval, not the design.** Measured on 2026-12-26 on the desktop container, polling every 3 s, as a share of one core: no polling 16%, today's method 22% (2 requests per poll), the pointer 41% (101 requests per poll). At 20 s the pointer should add about 4%, less than today's method at 3 s. A wait of up to 20 s is fine for a chat reply (decided 2026-12-26). So every listed chat is still asked on every poll; skipping quiet chats was considered and dropped.
+
+- **Default 20 s.** `BEEPERBOX_WEBHOOK_INTERVAL_MS` defaults to 20000 (was 10000), floor still 1000. For `poll_messages` the docs suggest 20 s. beeperbox enforces nothing: a shorter interval is the consumer's choice and cost. The CHANGELOG says so, because existing consumers that poll every few seconds will pay more.
+- **A call without `agent_name` gets a generated name,** carried inside the cursor. The caller sees no change: first call seeds from now and returns no messages, later calls return what is new.
+- **Such a cursor is never refused.** multis logs a poll error once and then retries the same cursor forever, so a refusal would stop it until someone deletes its cursor file. The cursor therefore also carries `ts`, the stamp of the newest message delivered so far (at the seed: now). If the saved state is gone, it is rebuilt from the cursor: everything stamped at or after `ts` is new, except the ids the cursor confirms. This can miss a message stamped before `ts` that was not delivered yet (it arrives late, its chat was in `failed_chats`, or it was beyond the first fetch of a chat with more than 100 waiting), but only after a loss of state.
+- **Old `{ts, ids}` cursors take the same route:** `ts` and `ids` start the state. Nothing to do for the caller. Each one gets its own state, because two consumers that are caught up hold the same old cursor; so the first poll with it always returns a new cursor.
+- **Nothing delivered, same cursor.** An idle poll returns the cursor it was given, so consumers and the webhook write nothing.
+- **Cleanup.** State of a generated name unused for 30 days is deleted (about 20 KB each). Its cursor still works, by the rule above. Named agents are never deleted, and with `agent_name` a cursor whose state is lost is still refused (decided for v0.12.0).
+- **Failed chats are reported.** `failed_chats` lists chats Beeper could not return; if none could be read, the poll errors.
+- **State files are shared between processes.** The HTTP server and a `--stdio` process read a file again when the other changed it, so the webhook recognises sends made over stdio and neither erases the other's pointers. No lock (decided 2026-12-26): under constant writes from both sides, about every 20 ms, 3% of sends and 6% of pointers were lost; an idle poll writes nothing.
+- **No way back without a loss.** v0.12.0 cannot read the new cursors: a consumer has to drop its cursor and start from now, and the webhook moves its state aside.
+- **The timestamp code is deleted,** with `gaps` and `possible_gap`, which cannot occur any more.
+
+**Go/no-go, passed 2026-12-26.** Cursors and `webhook-state.json` written by the real v0.12.0 code, one with a pending batch, carried over: 6 runs of 36 messages, none lost or repeated. 31, 150 and 320 new messages in one chat all arrived once, in order. At 20 s the container used 20.4% of a core, between 18.3% and 21.7% idle. Live with BotFather, from a v0.12.0 cursor: message and reply once each, also after the state file was deleted, and the reply was stamped earlier than the message.
+
+**Not proven.** A real merged chat; a run over days; the two processes against real Beeper. The known gap of §11.2 (old history loading on top of a new message before the first look) now also applies without `agent_name`.
+
+**Modules.** 1 callers without `agent_name` and the webhook (built) · 2 shared state files, `failed_chats` (built) · 3 nits, CHANGELOG, release.
 
 Candidates discussed, not built:
 

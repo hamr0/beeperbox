@@ -42,7 +42,7 @@ One opinionated MCP verb layer over Beeper — every tool returns a normalized `
 
 - **Read / triage** — `list_accounts` · `list_inbox` · `list_unread` · `get_chat` · `read_chat` · `search_messages`
 - **Write / act** — `send_message` · `note_to_self` · `react_to_message` · `archive_chat`
-- **Watch / reach** — `poll_messages` (watch primitive that marks nothing read in Beeper, read-only without `agent_name`, restart-safe cursor, `source` echo-guard) · `download_asset` (attachment bytes; every message carries `attachments[]`)
+- **Watch / reach** — `poll_messages` (watch primitive that marks nothing read in Beeper, restart-safe cursor, `source` echo-guard, `failed_chats` for chats Beeper could not return; poll every 20 s or slower unless the CPU cost is fine for you) · `download_asset` (attachment bytes; every message carries `attachments[]`)
 
 Full schemas and usage in the [main README](https://github.com/hamr0/beeperbox#the-mcp).
 

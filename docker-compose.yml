@@ -61,7 +61,7 @@ services:
       BEEPERBOX_SENT_LEDGER: ${BEEPERBOX_SENT_LEDGER:-}
       # Opt-in outbound webhook (off while URL is empty). See docs/GUIDE.md. The
       # cursor/pending state defaults to /root/.config/beeperbox/webhook-state.json,
-      # on the persisted config volume below.
+      # on the persisted config volume below. INTERVAL_MS defaults to 20000.
       BEEPERBOX_WEBHOOK_URL: ${BEEPERBOX_WEBHOOK_URL:-}
       BEEPERBOX_WEBHOOK_SECRET: ${BEEPERBOX_WEBHOOK_SECRET:-}
       BEEPERBOX_WEBHOOK_INTERVAL_MS: ${BEEPERBOX_WEBHOOK_INTERVAL_MS:-}
