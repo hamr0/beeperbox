@@ -95,7 +95,7 @@ curl -X POST http://localhost:23375 -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
-For stdio from the container, use `docker exec -i -e XDG_CONFIG_HOME=/root/.config/beeperbox-stdio beeperbox node /opt/mcp/server.js --stdio`. It works with Claude Code, Cursor, Cline, Continue, [bareagent](https://github.com/hamr0/bareagent) or any other MCP client.
+For stdio from the container, use `docker exec -i beeperbox node /opt/mcp/server.js --stdio`. It works with Claude Code, Cursor, Cline, Continue, [bareagent](https://github.com/hamr0/bareagent) or any other MCP client.
 
 ## The MCP
 
@@ -114,7 +114,7 @@ This is not a thin proxy over Beeper's API. It is 12 verbs built for an LLM to u
 | | `note_to_self` | the agent's private command channel, hidden from inbox views |
 | | `react_to_message` | an emoji reaction, visible on every network |
 | | `archive_chat` | marks a chat done (Beeper has no mark-as-read) |
-| **watch** | `poll_messages` | new messages since a cursor; restart-safe, marks nothing read in Beeper; with the optional `agent_name`, from that agent's own read pointer |
+| **watch** | `poll_messages` | new messages since a cursor; restart-safe, marks nothing read in Beeper; with the optional `agent_name`, from that agent's own read pointer; chats Beeper could not return are listed in `failed_chats` |
 | **push** | webhook *(opt-in, experimental)* | beeperbox POSTs to you when messages arrive, so you don't have to poll |
 
 Each message has a `source` field: `"api"` for messages beeperbox sent, `"external"` for everything else. An agent that both sends and watches a chat can use it to skip its own messages.

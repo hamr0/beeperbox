@@ -2916,3 +2916,299 @@ agentTest('webhook: idle ticks with the real poll write no state', async () => {
   assert.equal(h.saves.length, saves);
   assert.equal(h.posts.length, 1);
 });
+
+// ── two processes on one config dir (PRD §11.4 module 2) ──────────
+// Two real `server.js --stdio` processes, one XDG_CONFIG_HOME, a fake Beeper
+// over real HTTP (logBeeper behind it, plus sending).
+async function twoProcesses(t) {
+  const b = logBeeper();
+  const fake = global.fetch;
+  global.fetch = REAL_FETCH;
+  const sent = new Map(); // pending id → final id
+  const srv = require('node:http').createServer(async (req, res) => {
+    const m = req.url.match(/^\/v1\/chats\/([^/]+)\/messages(?:\/([^/?]+))?$/);
+    let r;
+    if (m && req.method === 'POST') {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      const pending = `pending-${sent.size + 1}`;
+      sent.set(pending, b.add(m[1], Date.now(), { text: JSON.parse(body).text, isSender: true }));
+      r = { chatID: m[1], pendingMessageID: pending };
+    } else if (m && m[2]) r = { id: sent.get(m[2]) };
+    else {
+      const f = await fake(`http://fake${req.url}`);
+      res.writeHead(f.status);
+      return res.end(await f.text());
+    }
+    res.end(JSON.stringify(r));
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const config = fs.mkdtempSync(path.join(os.tmpdir(), 'two-'));
+  const env = {
+    ...process.env, XDG_CONFIG_HOME: config, BEEPER_API: `http://127.0.0.1:${srv.address().port}`,
+    BEEPER_TOKEN: 'x', BEEPERBOX_PREFLIGHT: '0', BEEPERBOX_WEBHOOK_URL: '',
+  };
+  delete env.BEEPERBOX_SENT_LEDGER;
+  const children = [];
+  t.after(() => { for (const c of children) c.kill(); srv.close(); });
+  const start = () => {
+    const child = require('node:child_process').spawn(process.execPath, [path.join(__dirname, 'server.js'), '--stdio'],
+      { env, stdio: ['pipe', 'pipe', 'ignore'] });
+    children.push(child);
+    const waiting = new Map();
+    let buf = '';
+    let id = 0;
+    child.stdout.setEncoding('utf8').on('data', (d) => {
+      buf += d;
+      for (let nl; (nl = buf.indexOf('\n')) >= 0; buf = buf.slice(nl + 1)) {
+        const r = JSON.parse(buf.slice(0, nl));
+        waiting.get(r.id)(r);
+      }
+    });
+    return async (name, args = {}) => {
+      const n = ++id;
+      const answer = new Promise((r) => waiting.set(n, r));
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: n, method: 'tools/call', params: { name, arguments: args } }) + '\n');
+      const r = await answer;
+      assert.ok(!r.error, r.error?.message);
+      return JSON.parse(r.result.content[0].text);
+    };
+  };
+  const file = (name) => JSON.parse(fs.readFileSync(path.join(config, 'beeperbox', name), 'utf8'));
+  return { b, one: start(), other: start(), file };
+}
+
+test('two processes: a send in one is "api" in a poll by the other, which had its ledger loaded', { timeout: 20000 }, async (t) => {
+  const { b, one, other } = await twoProcesses(t);
+  b.add('c1', Date.now() - 86400000);
+  const seed = await other('poll_messages');
+  await other('read_chat', { chat_id: 'c1' }); // loads its ledger: empty, no file yet
+  await one('send_message', { chat_id: 'c1', text: 'first', client_tag: 't1' });
+  const first = await other('poll_messages', { cursor: seed.cursor });
+  assert.deepEqual(first.messages.map((m) => [m.text, m.source, m.client_tag]), [['first', 'api', 't1']]);
+  await one('send_message', { chat_id: 'c1', text: 'second' }); // the other now holds a non-empty one
+  const second = await other('poll_messages', { cursor: first.cursor });
+  assert.deepEqual(second.messages.map((m) => [m.text, m.source]), [['second', 'api']]);
+});
+
+test('two processes: interleaved saves keep both agents\' pointers and both sends', { timeout: 20000 }, async (t) => {
+  const { b, one, other, file } = await twoProcesses(t);
+  for (const c of ['c1', 'c2']) b.add(c, Date.now() - 86400000);
+  await one('read_chat', { chat_id: 'c1', agent_name: 'a' });
+  await other('read_chat', { chat_id: 'c1', agent_name: 'b' });
+  await one('read_chat', { chat_id: 'c2', agent_name: 'a' });
+  await other('read_chat', { chat_id: 'c2', agent_name: 'b' });
+  const kept = file('agent-bookmarks.json');
+  assert.deepEqual([Object.keys(kept.a?.chats || {}), Object.keys(kept.b?.chats || {})], [['c1', 'c2'], ['c1', 'c2']]);
+  await one('send_message', { chat_id: 'c1', text: 'x' });
+  await other('send_message', { chat_id: 'c1', text: 'y' });
+  await one('send_message', { chat_id: 'c1', text: 'z' });
+  assert.equal(file('sent-ledger.json').filter((e) => e.resolved).length, 3);
+});
+
+test('two processes: a pointer moved by one is seen by the other', { timeout: 20000 }, async (t) => {
+  const { b, one, other } = await twoProcesses(t);
+  b.add('c1', Date.now() - 86400000);
+  await one('read_chat', { chat_id: 'c1', agent_name: 'a' });
+  b.add('c1', Date.now());
+  assert.equal((await other('get_chat', { chat_id: 'c1', agent_name: 'a' })).agent_unread_count, 1);
+  await one('read_chat', { chat_id: 'c1', agent_name: 'a' });
+  assert.equal((await other('get_chat', { chat_id: 'c1', agent_name: 'a' })).agent_unread_count, 0);
+});
+
+// Another process writing a store: tmp file renamed over it, as writeJsonAtomic does.
+function otherWrites(file, change) {
+  let data;
+  try { data = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { data = undefined; }
+  const tmp = `${file}.other.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(change(data)));
+  fs.renameSync(tmp, file);
+}
+// Runs `during` once, while the first request matching `re` is in flight.
+function whileFetching(re, during) {
+  const f = global.fetch;
+  let done = false;
+  global.fetch = async (url, init) => {
+    const r = await f(url, init);
+    if (!done && re.test(String(url))) { done = true; during(); }
+    return r;
+  };
+}
+const ledgerFile = () => S.ledgerPath();
+
+for (const [what, chat, want] of [
+  ['another chat: the pointer still advances', 'c2', 'c1@41'],
+  ['this chat: its pointer is not overwritten', 'c1', 'c1@5'],
+]) {
+  agentTest(`shared store: another process moves ${what}, during a fetch`, async () => {
+    const b = logBeeper({ pageSize: 20 });
+    for (let i = 0; i < 61; i++) b.add('c1', later(1));
+    S.setBookmark('a', 'c1', { cursor: 'c1@1', ids: b.chats.get('c1').map((m) => m.id) });
+    whileFetching(/\/messages\?/, () => otherWrites(bmFile(), (j) => {
+      j.a.chats[chat] = { cursor: `${chat}@5`, ids: ['theirs'] };
+      return j;
+    }));
+    await countOf('c1');
+    assert.equal(S.getBookmark('a', 'c1').cursor, want);
+    assert.deepEqual(states().a.chats[chat].ids.includes('theirs'), chat === 'c2' || want === 'c1@5');
+  });
+}
+
+for (const [what, theirs] of [
+  ['added an entry', (j) => [...j, { chat_id: 'c9', sent_ids: ['theirs'], resolved: true, text_hash: 'h', ts: 1 }]],
+  ['dropped ours', () => [{ chat_id: 'c9', sent_ids: ['theirs'], resolved: true, text_hash: 'h', ts: 1 }]],
+]) {
+  test(`shared store: another process ${what} while a send resolves -> both are on disk, ours resolved`, () => withLedger(async () => {
+    stubAgent({ chats: [chatRaw()] });
+    whileFetching(/\/messages\/p1$/, () => otherWrites(ledgerFile(), theirs));
+    await S.callTool('send_message', { chat_id: 'c1', text: 'hi' });
+    const on = JSON.parse(fs.readFileSync(ledgerFile(), 'utf8'));
+    assert.deepEqual(on.map((e) => [e.sent_ids.join(), e.resolved]).sort(), [['p1,final1', true], ['theirs', true]]);
+  }));
+}
+
+// How often a store file is read while `fn` runs.
+async function storeReads(fn) {
+  const read = fs.readFileSync;
+  let n = 0;
+  fs.readFileSync = (f, ...a) => { if (String(f) === ledgerFile() || String(f) === bmFile()) n++; return read(f, ...a); };
+  try { await fn(); } finally { fs.readFileSync = read; }
+  return n;
+}
+
+agentTest('shared store: an unchanged file is not read again, a changed one once', async () => {
+  const b = logBeeper();
+  for (let i = 0; i < 100; i++) history(b, `c${i}`, 1);
+  const seed = await poll();
+  S.recordSent({ chat_id: 'c1', sent_id: 'p', text: 'x' });
+  const idle = await poll(seed.cursor);
+  assert.equal(await storeReads(async () => { await poll(idle.cursor); await poll(idle.cursor); }), 0);
+  otherWrites(bmFile(), (j) => ({ ...j, z: { since: iso(0), chats: {} } }));
+  otherWrites(ledgerFile(), (j) => [...j, { chat_id: 'c9', sent_ids: ['theirs'], ts: 1 }]);
+  assert.equal(await storeReads(async () => { await poll(idle.cursor); await poll(idle.cursor); }), 2);
+  assert.ok(states().z);
+});
+
+agentTest('shared store: a corrupt file moved aside, then not writable: kept in memory, one warning', async () => {
+  writeBm('{not json');
+  const write = fs.writeFileSync;
+  const out = await stderrOf(async () => {
+    fs.writeFileSync = () => { throw Object.assign(new Error('full'), { code: 'ENOSPC' }); };
+    try {
+      S.setBookmark('a', 'c1', { cursor: 'k', ids: [] });
+      S.setBookmark('a', 'c2', { cursor: 'l', ids: [] });
+      assert.equal(S.getBookmark('a', 'c1').cursor, 'k');
+    } finally { fs.writeFileSync = write; }
+  });
+  assert.equal(out.match(/persist failed/g).length, 1);
+});
+
+// ── failed_chats: a chat Beeper could not return (module 2) ───────
+const failMessages = (b, ...chats) => {
+  const f = global.fetch;
+  const failing = new Set(chats);
+  global.fetch = async (url, init) => {
+    const m = String(url).match(/\/v1\/chats\/([^/]+)\/messages/);
+    return m && failing.has(m[1]) ? { ok: false, status: 500, text: async () => `boom ${m[1]}` } : f(url, init);
+  };
+  return failing;
+};
+
+for (const [mode, call] of [['with agent_name', poll], ['without agent_name', bare]]) {
+  agentTest(`failed_chats ${mode}: the seed reports them, others are delivered, an idle poll keeps its cursor, the messages come later`, async () => {
+    const b = logBeeper();
+    history(b, 'c1');
+    history(b, 'c2');
+    const failing = failMessages(b, 'c2');
+    const seed = await call();
+    assert.deepEqual(seed.failed_chats, ['c2']);
+    const lost = b.add('c2', later(1));
+    const got = b.add('c1', later(2));
+    const r = await call(seed.cursor);
+    assert.deepEqual([idsOf(r), r.failed_chats], [[got], ['c2']]);
+    const confirmed = await call(r.cursor);
+    assert.deepEqual([idsOf(confirmed), confirmed.failed_chats], [[], ['c2']]);
+    const idle = await call(confirmed.cursor);
+    assert.equal(idle.cursor, confirmed.cursor);
+    assert.deepEqual(idle.failed_chats, ['c2']);
+    failing.clear();
+    const back = await call(idle.cursor);
+    assert.deepEqual(idsOf(back), [lost]);
+    assert.ok(!('failed_chats' in back));
+  });
+
+  agentTest(`failed_chats ${mode}: a failing merged member is the merged chat, once; the other member is delivered`, async () => {
+    const b = mergedBeeper();
+    history(b, 'c1');
+    const seed = await call();
+    const failing = failMessages(b, 'A');
+    const got = b.add('B', later(1));
+    const r = await call(seed.cursor);
+    assert.deepEqual([idsOf(r), r.failed_chats], [[got], ['M']]);
+    failing.add('B');
+    assert.deepEqual((await call(r.cursor)).failed_chats, ['M']);
+  });
+
+  agentTest(`failed_chats ${mode}: only a merged chat, one member failing: the other is delivered, no error`, async () => {
+    const b = mergedBeeper();
+    const seed = await call();
+    failMessages(b, 'A');
+    const got = b.add('B', later(1));
+    const r = await call(seed.cursor);
+    assert.deepEqual([idsOf(r), r.failed_chats], [[got], ['M']]);
+  });
+
+  agentTest(`failed_chats ${mode}: a member not on this device (404) is not a failure`, async () => {
+    const b = withAbsentMember();
+    const seed = await call();
+    const r = await call(seed.cursor);
+    assert.ok(!('failed_chats' in seed) && !('failed_chats' in r));
+  });
+
+  agentTest(`failed_chats ${mode}: every chat failing throws the first error, at the seed too`, async () => {
+    const b = logBeeper();
+    history(b, 'c1');
+    history(b, 'c2');
+    const failing = failMessages(b, 'c1', 'c2');
+    await assert.rejects(call(), /boom c1/);
+    failing.clear();
+    const seed = await call();
+    failing.add('c1').add('c2');
+    await assert.rejects(call(seed.cursor), /boom c1/);
+    await assert.rejects(call(seed.cursor, { chat_id: 'c2' }), /boom c2/);
+  });
+}
+
+agentTest('failed_chats: no chats listed is not a failure', async () => {
+  logBeeper();
+  const seed = await bare();
+  assert.ok(!('failed_chats' in seed));
+  assert.ok(!('failed_chats' in await bare(seed.cursor)));
+});
+
+agentTest('failed_chats: a failed first call or old-cursor call leaves no generated state behind', async () => {
+  const b = logBeeper();
+  history(b, 'c1');
+  failMessages(b, 'c1');
+  await assert.rejects(bare());
+  await assert.rejects(bare(oldCursor(iso(-10), ['x'])));
+  assert.deepEqual(states(), {});
+});
+
+agentTest('webhook: every chat failing is logged and keeps the cursor; a partial failure posts the usual payload', async () => {
+  const b = logBeeper();
+  history(b, 'c1');
+  history(b, 'c2');
+  const h = realWebhook({ cursor: null, pending: null });
+  await h.tick();
+  const cursor = h.st.cursor;
+  const failing = failMessages(b, 'c1', 'c2');
+  await h.tick();
+  assert.deepEqual([h.st.cursor, h.posts.length], [cursor, 0]);
+  assert.match(h.logs.join('|'), /poll failed: .*boom c/);
+  failing.delete('c1');
+  const got = b.add('c1', later(1));
+  await h.tick();
+  assert.deepEqual(h.sent(), [got]);
+  assert.deepEqual(Object.keys(JSON.parse(h.posts[0].body).data), ['chats']);
+});

@@ -49,7 +49,7 @@ The raw HTTP API (`http://localhost:23373/v1/*`) exposes ~20 more operations —
 
 Stdio is the canonical MCP transport for clients that spawn the server as a subprocess. Each client gets its own fresh process with the container's env automatically inherited.
 
-Each beeperbox process needs its own config dir: the sent-ledger (echo-guard), agent bookmarks and webhook state are per process, and two processes on one dir lose entries. The `-e XDG_CONFIG_HOME=…` below keeps the stdio process apart from the container's HTTP server (inside the persisted volume); give each further stdio client running at the same time its own name, and if you set `BEEPERBOX_SENT_LEDGER`, override that per process too, since it wins over `XDG_CONFIG_HOME`. A process does not see sends made through another one: the HTTP server, and so its webhook, reports a message sent over stdio as `source: "external"`.
+A stdio process can share the config dir with the HTTP server and with other stdio processes: each reads the sent-ledger and agent bookmarks again after another has changed them, so the webhook recognises a reply sent over stdio. Two writes at the very same moment can still lose one of them.
 
 ### Claude Code / Claude Desktop
 
@@ -60,7 +60,7 @@ Add to `~/.claude/mcp.json` (or `~/.config/claude/mcp.json`):
   "mcpServers": {
     "beeperbox": {
       "command": "docker",
-      "args": ["exec", "-i", "-e", "XDG_CONFIG_HOME=/root/.config/beeperbox-stdio", "beeperbox", "node", "/opt/mcp/server.js", "--stdio"]
+      "args": ["exec", "-i", "beeperbox", "node", "/opt/mcp/server.js", "--stdio"]
     }
   }
 }
@@ -79,7 +79,7 @@ bareagent's `src/mcp-bridge.js` auto-discovers MCP servers from standard IDE con
   "mcpServers": {
     "beeperbox": {
       "command": "docker",
-      "args": ["exec", "-i", "-e", "XDG_CONFIG_HOME=/root/.config/beeperbox-stdio", "beeperbox", "node", "/opt/mcp/server.js", "--stdio"]
+      "args": ["exec", "-i", "beeperbox", "node", "/opt/mcp/server.js", "--stdio"]
     }
   }
 }
@@ -172,7 +172,9 @@ Full-text search across all messages in all chats. Hits include `chat_id` + `net
 The **watch primitive** — a passive "what's new since I last looked?" feed for a poll loop. Returns every message that arrived after an opaque `cursor`, across all recent chats (or one chat if `chat_id` is given). **It never marks anything read in Beeper, never archives, never sends.** It does save read state of its own (`agent-bookmarks.json`), and passing a returned `cursor` back marks that batch read for this caller. Each poll makes about 100 requests to Beeper, with or without `agent_name`. Every 20 s is a good interval; shorter is your choice and costs CPU (measured on a desktop at every 3 s: about 25% of one core on top of idle).
 
 **Arguments:** `{cursor?: string, chat_id?: string, limit?: integer(1..100) = 50, agent_name?: string}`.
-**Returns:** `{cursor: string, messages: Message[], has_more: boolean, seeded?: true}`.
+**Returns:** `{cursor: string, messages: Message[], has_more: boolean, seeded?: true, failed_chats?: string[]}`.
+
+`failed_chats` is present only when Beeper could not return some chat: its ids (for a merged chat the merged chat's id, also when one member failed), each once. That is not "nothing new": the other chats are still delivered, and the failed chat's messages come on a later poll. If no listed chat could be read at all, the call returns the first error instead. A merged member that is not on this device (404) is not a failure. The webhook payload does not carry it.
 
 How the loop works:
 

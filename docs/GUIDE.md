@@ -506,7 +506,7 @@ beeperbox exposes 12 semantic tools over Model Context Protocol on two interchan
 | `list_accounts` | — | Array of accounts with `network` slug + `network_label` | Discover which platforms are reachable at session start |
 | `list_inbox` | — | Array of `Chat` | Triage: what's happening right now |
 | `list_unread` | — | Array of `Chat` (unread only) | "What needs my attention?" — primary inbox check. With the optional `agent_name`, a chat can be listed with agent_unread_count 0 (the human has not read it in Beeper, but you have). `marked_unread` is Beeper's flag for the human and stays set until the human opens the chat, even if the agent has read or answered it; `agent_unread_count` is the agent's own count. |
-| `poll_messages` | — | `{cursor, messages: Message[], has_more}` | Watch loop: "what's new since I last looked?" — passive, restart-resumable, echo-guarded |
+| `poll_messages` | — | `{cursor, messages: Message[], has_more, failed_chats?}` | Watch loop: "what's new since I last looked?" — passive, restart-resumable, echo-guarded |
 | `get_chat` | `chat_id` | `Chat` | Refresh one chat's state before replying |
 | `read_chat` | `chat_id` | Array of `Message` (oldest first) | Pull conversation context for the LLM to reason about (with the optional `agent_name`, moves that agent's read pointer up to the newest message, even if `limit` is smaller than the unread count; pass `limit >= agent_unread_count` to see all of it) |
 | `search_messages` | `query` | Array of `Message` | Follow-up lookups, historical context, "what did X say about Y" |
@@ -518,7 +518,7 @@ beeperbox exposes 12 semantic tools over Model Context Protocol on two interchan
 
 #### `poll_messages` — the watch loop
 
-A passive new-messages-since-cursor feed; the right tool for an agent that wants to *react* to incoming messages instead of repeatedly diffing `list_inbox` by hand. It never marks anything read in Beeper or archives. The first call (omit `cursor`) **seeds** from now and returns `{cursor, messages: [], seeded: true}`; pass the cursor back on each later call to get what has arrived since, plus a fresh cursor (the same one when there is nothing new, except on the first poll with a cursor from 0.12.0 or earlier). A batch counts as read only when you pass its cursor back, so it comes again after a crash; the cursor is **restart-resumable**, so persist it after handling the batch. `has_more: true` means more is immediately fetchable — keep polling until it's `false`, then sleep. Includes the account's own messages on purpose; branch on each message's **`source`** field (`"api"` = sent by this beeperbox, skip it; `"external"` = everything else including the owner's own Note-to-self commands) rather than `sender.is_self`, which can't tell the agent's API sends from the human's own typing. Without `agent_name` the read state is kept under a generated name carried in the cursor; if it is lost or unused for 30 days it is rebuilt from the cursor. With the optional `agent_name`, the feed uses that agent's own read pointer (shared with `read_chat` and `agent_unread_count`), the first call can return messages if another call already used the name, and messages from before the agent's first use are never delivered. Each poll makes about 100 requests to Beeper, with or without `agent_name`. Every 20 s is a good interval; shorter is your choice and costs CPU (measured on a desktop at every 3 s: about 25% of one core on top of idle). A merged chat costs one request per member. See `beeperbox.context.md` for the details and limits. The poll interval is yours — beeperbox provides the *ability* to watch, not a *policy* about cadence.
+A passive new-messages-since-cursor feed; the right tool for an agent that wants to *react* to incoming messages instead of repeatedly diffing `list_inbox` by hand. It never marks anything read in Beeper or archives. The first call (omit `cursor`) **seeds** from now and returns `{cursor, messages: [], seeded: true}`; pass the cursor back on each later call to get what has arrived since, plus a fresh cursor (the same one when there is nothing new, except on the first poll with a cursor from 0.12.0 or earlier). A batch counts as read only when you pass its cursor back, so it comes again after a crash; the cursor is **restart-resumable**, so persist it after handling the batch. `has_more: true` means more is immediately fetchable — keep polling until it's `false`, then sleep. Includes the account's own messages on purpose; branch on each message's **`source`** field (`"api"` = sent by this beeperbox, skip it; `"external"` = everything else including the owner's own Note-to-self commands) rather than `sender.is_self`, which can't tell the agent's API sends from the human's own typing. Without `agent_name` the read state is kept under a generated name carried in the cursor; if it is lost or unused for 30 days it is rebuilt from the cursor. With the optional `agent_name`, the feed uses that agent's own read pointer (shared with `read_chat` and `agent_unread_count`), the first call can return messages if another call already used the name, and messages from before the agent's first use are never delivered. Each poll makes about 100 requests to Beeper, with or without `agent_name`. Every 20 s is a good interval; shorter is your choice and costs CPU (measured on a desktop at every 3 s: about 25% of one core on top of idle). A merged chat costs one request per member. `failed_chats` (only present when not empty) lists chat ids Beeper could not return: their messages come on a later poll, and if every chat fails the call returns an error. See `beeperbox.context.md` for the details and limits. The poll interval is yours — beeperbox provides the *ability* to watch, not a *policy* about cadence.
 
 #### `download_asset` — reach an attachment's bytes (MCP-only)
 
@@ -612,7 +612,7 @@ EOF
   "mcpServers": {
     "beeperbox": {
       "command": "docker",
-      "args": ["exec", "-i", "-e", "XDG_CONFIG_HOME=/root/.config/beeperbox-stdio", "beeperbox", "node", "/opt/mcp/server.js", "--stdio"]
+      "args": ["exec", "-i", "beeperbox", "node", "/opt/mcp/server.js", "--stdio"]
     }
   }
 }
@@ -620,7 +620,7 @@ EOF
 
 The client spawns a fresh server process per session; stdio becomes the protocol channel and the MCP server inherits the container's `BEEPER_TOKEN` env automatically.
 
-Each beeperbox process needs its own config dir: the sent-ledger (echo-guard), agent bookmarks and webhook state are per process, and two processes on one dir lose entries. The `-e XDG_CONFIG_HOME=…` above keeps the stdio process apart from the container's HTTP server (inside the persisted volume); give each further stdio client running at the same time its own name, and if you set `BEEPERBOX_SENT_LEDGER`, override that per process too, since it wins over `XDG_CONFIG_HOME`. A process does not see sends made through another one: the HTTP server, and so its webhook, reports a message sent over stdio as `source: "external"`.
+A stdio process can share the config dir with the HTTP server and with other stdio processes: each reads the sent-ledger and agent bookmarks again after another has changed them, so the webhook recognises a reply sent over stdio. Two writes at the very same moment can still lose one of them.
 
 **HTTP transport (remote agents, web, no-code tools)** — point your client at `http://localhost:23375` (or the appropriate host/IP if you've tunneled it). No configuration needed beyond the URL — the same server handles both transports out of one file.
 
@@ -635,7 +635,7 @@ curl -s -X POST http://localhost:23375 \
 
 # any tool via stdio from the host
 echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
-  | docker exec -i -e XDG_CONFIG_HOME=/root/.config/beeperbox-stdio beeperbox node /opt/mcp/server.js --stdio
+  | docker exec -i beeperbox node /opt/mcp/server.js --stdio
 ```
 
 ---
@@ -698,7 +698,7 @@ On boot it logs a one-line reachability verdict so a bad token or unreachable Be
 }
 ```
 
-Each beeperbox process needs its own config dir, so if two clients run `npx beeperbox` on one host, set a different `XDG_CONFIG_HOME` for each.
+Several `npx beeperbox --stdio` clients on one host can share the config dir.
 
 **Env contract** (all optional except `BEEPER_TOKEN`):
 
