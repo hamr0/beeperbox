@@ -269,7 +269,7 @@ test('addResolvedId attaches the final id, retires the text fallback, and persis
   try { fs.unlinkSync(file); } catch { /* not there */ }
   process.env.BEEPERBOX_SENT_LEDGER = file;
   try {
-    S._resetLedger();
+    S._resetStores();
     const entry = S.recordSent({ chat_id: 'c1', sent_id: 'pending1', text: 'hi', client_tag: 't' });
     assert.equal(entry.resolved, false);
     S.addResolvedId(entry, 'final1');
@@ -280,14 +280,14 @@ test('addResolvedId attaches the final id, retires the text fallback, and persis
     assert.equal(S.matchSentMessage({ id: 'pending1', chat_id: 'c1', text: 'hi', is_self: true }, S.loadLedger(), Date.now()).source, 'api');
 
     // Reload from disk → the resolution survived a "restart".
-    S._resetLedger();
+    S._resetStores();
     const reloaded = S.loadLedger();
     assert.equal(reloaded[0].resolved, true);
     assert.deepEqual([...reloaded[0].sent_ids].sort(), ['final1', 'pending1']);
   } finally {
     try { fs.unlinkSync(file); } catch { /* ignore */ }
     delete process.env.BEEPERBOX_SENT_LEDGER;
-    S._resetLedger();
+    S._resetStores();
   }
 });
 
@@ -296,14 +296,14 @@ test('recordSent caps an oversized client_tag (ledger-bloat guard)', () => {
   try { fs.unlinkSync(file); } catch { /* not there */ }
   process.env.BEEPERBOX_SENT_LEDGER = file;
   try {
-    S._resetLedger();
+    S._resetStores();
     S.recordSent({ chat_id: 'c1', sent_id: 'p1', text: 'hi', client_tag: 'y'.repeat(5000) });
     const led = S.loadLedger();
     assert.equal(led[0].client_tag.length, 256);
   } finally {
     try { fs.unlinkSync(file); } catch { /* ignore */ }
     delete process.env.BEEPERBOX_SENT_LEDGER;
-    S._resetLedger();
+    S._resetStores();
   }
 });
 
@@ -369,14 +369,14 @@ test('persistLedger creates the parent dir on a fresh host (no pre-existing conf
   try { fs.rmSync(path.join(os.tmpdir(), `bb-mkdir-test-${process.pid}`), { recursive: true, force: true }); } catch { /* not there */ }
   process.env.BEEPERBOX_SENT_LEDGER = file;
   try {
-    S._resetLedger();
+    S._resetStores();
     assert.ok(!fs.existsSync(dir), 'precondition: dir does not exist yet');
     S.recordSent({ chat_id: 'c1', sent_id: 'p1', text: 'hi', client_tag: null });
     assert.ok(fs.existsSync(file), 'ledger persisted into a freshly-created dir');
   } finally {
     try { fs.rmSync(path.join(os.tmpdir(), `bb-mkdir-test-${process.pid}`), { recursive: true, force: true }); } catch { /* ignore */ }
     delete process.env.BEEPERBOX_SENT_LEDGER;
-    S._resetLedger();
+    S._resetStores();
   }
 });
 
@@ -386,12 +386,12 @@ test('recordSent persists and loadLedger restores across a "restart"', () => {
   try { fs.unlinkSync(file); } catch { /* not there yet */ }
   process.env.BEEPERBOX_SENT_LEDGER = file;
   try {
-    S._resetLedger();
+    S._resetStores();
     S.recordSent({ chat_id: 'c1', sent_id: 'p1', text: 'persist me', client_tag: 'tag-1' });
     assert.ok(fs.existsSync(file), 'ledger file should be written');
 
     // Simulate a fresh process: forget the in-memory ledger, reload from disk.
-    S._resetLedger();
+    S._resetStores();
     const reloaded = S.loadLedger();
     assert.equal(reloaded.length, 1);
     const got = S.matchSentMessage({ id: 'p1', chat_id: 'c1', text: 'persist me', is_self: true }, reloaded, Date.now());
@@ -399,7 +399,7 @@ test('recordSent persists and loadLedger restores across a "restart"', () => {
   } finally {
     try { fs.unlinkSync(file); } catch { /* ignore */ }
     delete process.env.BEEPERBOX_SENT_LEDGER;
-    S._resetLedger();
+    S._resetStores();
   }
 });
 
@@ -1209,11 +1209,11 @@ function stubKeepUnread({ chat, getFails = false, unreadFails = false, sendChatI
 }
 const withLedger = async (fn) => {
   const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'bbx-ku-')), 'ledger.json');
-  process.env.BEEPERBOX_SENT_LEDGER = file; S._resetLedger();
+  process.env.BEEPERBOX_SENT_LEDGER = file; S._resetStores();
   S._setNow(() => Date.parse(T0)); // agents start at T0, so T0-stamped messages are not history
   try { await fn(); } finally {
     S._setNow();
-    global.fetch = REAL_FETCH; delete process.env.BEEPERBOX_SENT_LEDGER; S._resetLedger(); S._resetAccountCache();
+    global.fetch = REAL_FETCH; delete process.env.BEEPERBOX_SENT_LEDGER; S._resetStores(); S._resetAccountCache();
   }
 };
 const keys = (calls) => calls.map((c) => c.key.replace('/v1/chats/c1', 'C'));
@@ -1255,7 +1255,7 @@ test('echo-guard merged chat: a send reads back as api under the addressed paren
   stubKeepUnread({ chat: { id: 'c1' }, sendChatID: 'child' });
   const r = await S.callTool('send_message', { chat_id: 'c1', text: 'hi', client_tag: 't' });
   assert.equal(r.chat_id, 'child');
-  S._resetLedger(); // read from disk: the addressed id must be persisted
+  S._resetStores(); // read from disk: the addressed id must be persisted
   assert.deepEqual(readBack('c1'), { source: 'api', client_tag: 't' });
   assert.deepEqual(readBack('child'), { source: 'api', client_tag: 't' });
   assert.equal(readBack('third').source, 'external');
@@ -1554,7 +1554,7 @@ test('list_inbox does not carry agent_unread_count', () => withLedger(async () =
 
 test('sent-ledger persist is atomic: a crash mid-write leaves the previous ledger loadable', () => withLedger(async () => {
   S.recordSent({ chat_id: 'c1', sent_id: 'p1', text: 'first' });
-  S._resetLedger();
+  S._resetStores();
   assert.equal(S.loadLedger().length, 1);
   const realWrite = fs.writeFileSync;
   fs.writeFileSync = (p, data, opts) => {
@@ -1563,7 +1563,7 @@ test('sent-ledger persist is atomic: a crash mid-write leaves the previous ledge
   };
   try { S.recordSent({ chat_id: 'c1', sent_id: 'p2', text: 'second' }); }
   finally { fs.writeFileSync = realWrite; }
-  S._resetLedger();
+  S._resetStores();
   const entries = S.loadLedger();
   assert.equal(entries.length, 1);
   assert.deepEqual(entries[0].sent_ids, ['p1']);
@@ -1629,7 +1629,7 @@ test('bookmark store: lives beside the sent-ledger, survives a restart, one entr
   assert.equal(bmFile(), path.join(path.dirname(S.ledgerPath()), 'agent-bookmarks.json'));
   S.setBookmark('a', 'c1', { cursor: 'k1', ids: ['m1'] });
   S.setBookmark('b', 'c1', { cursor: 'k2', ids: ['m2'] });
-  S._resetLedger();
+  S._resetStores();
   assert.deepEqual(S.getBookmark('a', 'c1'), { cursor: 'k1', ids: ['m1'] });
   assert.deepEqual(S.getBookmark('b', 'c1'), { cursor: 'k2', ids: ['m2'] });
   assert.equal(S.getBookmark('a', 'c2'), undefined);
@@ -1647,7 +1647,7 @@ test('bookmark store: an agent_name or chat_id of __proto__ is an ordinary key',
   assert.equal(({}).__proto__.cursor, undefined);
   assert.equal(S.getBookmark('other', 'c1'), undefined);
   assert.equal(S.getBookmark('constructor', 'c1'), undefined);
-  S._resetLedger();
+  S._resetStores();
   assert.equal(S.getBookmark('__proto__', '__proto__').cursor, 'p');
 }));
 
@@ -1922,12 +1922,12 @@ agentTest('agent poll: an unconfirmed batch comes again, after a restart too; a 
   const seed = await poll();
   const want = [b.add('c1', later(1)), b.add('c1', later(2))];
   const lost = await poll(seed.cursor);
-  S._resetLedger(); // restart: reload from disk
+  S._resetStores(); // restart: reload from disk
   const again = await poll(seed.cursor);
   assert.deepEqual([idsOf(lost), idsOf(again)], [want, want]);
-  S._resetLedger();
+  S._resetStores();
   assert.deepEqual(idsOf(await poll(again.cursor)), []);
-  S._resetLedger();
+  S._resetStores();
   assert.deepEqual(idsOf(await poll()), [], 'without any cursor');
   assert.deepEqual(idsOf(await poll(seed.cursor)), [], 'an old cursor does not rewind');
 });
@@ -2033,7 +2033,7 @@ agentTest('agent poll: a new chat delivers everything stamped since the agent st
 
 agentTest('agent poll: a busy new chat gets a cursor at first look, so later polls do not read it all again', async () => {
   for (const older of [0, 30]) { // a brand-new chat, and one with history
-    S._resetLedger();
+    S._resetStores();
     fs.rmSync(S.bookmarksPath(), { force: true });
     const b = logBeeper();
     history(b, 'c1');
@@ -2076,7 +2076,7 @@ agentTest('agent poll: a cursor whose saved read state is gone is refused, not s
   const { cursor } = await poll();
   b.add('c1', later(1)); // arrives while the server is down
   fs.rmSync(S.bookmarksPath());
-  S._resetLedger();
+  S._resetStores();
   S._setNow(() => later(10));
   await assert.rejects(poll(cursor), /no saved read state/);
   await assert.rejects(poll(cursor), /no saved read state/, 'the refusal itself does not start a new state');
@@ -2366,7 +2366,7 @@ agentTest('merged chat: a poll neither fails nor logs for a member not on this d
 
 agentTest('control: a 500 from a member, or a 404 from a chat that is not one, still errors, omits and logs', async () => {
   for (const [merged, id, set] of [[true, 'B', 'failing'], [false, 'B', 'gone']]) {
-    S._resetLedger();
+    S._resetStores();
     fs.rmSync(S.bookmarksPath(), { force: true });
     const b = mergedBeeper(merged);
     b.add('B', later(1));
@@ -2503,7 +2503,7 @@ for (const crashes of [false, true]) {
     for (let seed = 1; seed <= 60; seed++) {
       let x = seed * 2654435761 % 2147483647;
       const rnd = (k) => { x = x * 48271 % 2147483647; return x % k; };
-      S._resetLedger();
+      S._resetStores();
       fs.rmSync(S.bookmarksPath(), { force: true });
       const b = logBeeper({ pageSize: 2 + rnd(6) });
       const chatIds = ['c1', 'c2', 'c3'];
@@ -2551,7 +2551,7 @@ for (const crashes of [false, true]) {
             for (const m of b.chats.get(c)) shown.add(m.id);
           }
         } else if (op === 8) await S.callTool('list_unread', { agent_name: 'a', limit: 100 });
-        else S._resetLedger();
+        else S._resetStores();
       }
       for (let i = 0; ; i++) {
         const r = await step(true);
@@ -2580,7 +2580,7 @@ async function drainBare(cursor, o = {}) {
   throw new Error('drain did not finish');
 }
 const states = () => JSON.parse(fs.readFileSync(S.bookmarksPath(), 'utf8'));
-const loseState = () => { fs.rmSync(S.bookmarksPath(), { force: true }); S._resetLedger(); };
+const loseState = () => { fs.rmSync(S.bookmarksPath(), { force: true }); S._resetStores(); };
 const iso = (s) => new Date(later(s)).toISOString();
 const DAY = 86400000;
 // How often a file is written while `fn` runs.
@@ -2653,7 +2653,7 @@ agentTest('poll without agent_name: an unconfirmed batch comes again, and small 
   const want = [];
   for (let i = 0; i < 45; i++) want.push(b.add(i % 3 ? 'c1' : 'c2', later(1 + i)));
   const lost = await bare(seed.cursor, { limit: 7 });
-  S._resetLedger();
+  S._resetStores();
   const again = await bare(seed.cursor, { limit: 7 });
   assert.deepEqual([idsOf(lost), idsOf(again)], [want.slice(0, 7), want.slice(0, 7)]);
   assert.equal(again.has_more, true);
@@ -2688,7 +2688,7 @@ agentTest('poll without agent_name: a corrupt bookmarks file does not refuse the
   const { cursor } = await bare();
   const m = b.add('c1', later(1));
   fs.writeFileSync(S.bookmarksPath(), '{broken');
-  S._resetLedger();
+  S._resetStores();
   assert.deepEqual((await drainBare(cursor)).got, [m]);
 });
 
@@ -2706,7 +2706,7 @@ function oldWorld() {
 agentTest('old timestamp cursor: ts and ids carry over; sent again it starts its own state and the batch comes again', async () => {
   const { want, cur } = oldWorld();
   const first = await bare(cur);
-  S._resetLedger(); // the caller crashed before saving the returned cursor
+  S._resetStores(); // the caller crashed before saving the returned cursor
   const again = await bare(cur);
   assert.deepEqual([idsOf(first), idsOf(again)], [want, want]);
   assert.equal(Object.keys(states()).length, 2);
@@ -2882,7 +2882,7 @@ agentTest('webhook: an old state file with a pending batch sends it, then carrie
 
 agentTest('webhook: an old state file and a poller holding the same cursor each get everything', async () => {
   for (const webhookFirst of [true, false]) {
-    S._resetLedger();
+    S._resetStores();
     fs.rmSync(S.bookmarksPath(), { force: true });
     const { want, cur } = oldWorld();
     const h = realWebhook({ cursor: cur, pending: null });

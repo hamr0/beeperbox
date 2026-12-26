@@ -1136,7 +1136,7 @@ function mergedMembers(raw) {
 // (404). Like Beeper, skip such a member. Ask this about merged members only.
 const notOnDevice = (e) => e.httpStatus === 404;
 
-// The only writer of bookmarks.
+// The only writer of a chat's pointer; whole records: agentRecord, generatedState, dropState.
 function setBookmark(agentName, chatID, { cursor, ids }) {
   agentRecord(agentName).chats[chatID] = { cursor, ids };
   saveBookmarks();
@@ -2153,8 +2153,8 @@ module.exports = {
   recordSent,
   addResolvedId,
   loadLedger,
-  // test hook: drop the in-memory ledger so a test can re-load from a fresh path
-  _resetLedger: () => { ledgerStore.stamp = null; ledgerPersistWarned = false; bookmarkStore.stamp = null; bookmarksPersistWarned = false; },
+  // test hook: drop the cached ledger and bookmarks so a test can re-load them from a fresh path
+  _resetStores: () => { ledgerStore.stamp = null; ledgerPersistWarned = false; bookmarkStore.stamp = null; bookmarksPersistWarned = false; },
   bookmarksPath,
   getBookmark,
   setBookmark,
