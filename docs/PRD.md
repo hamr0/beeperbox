@@ -344,7 +344,7 @@ no bookmark yet = Beeper's unreadCount (no request, never capped, nothing stored
 
 **Out of scope.** Beeper's WebSocket (`/v1/ws`) as the source of messages: its docs say delivery is at-most-once with no replay after a disconnect. The POC may use it to check answers. Also out: a new tool, marking anything read in Beeper, resetting a pointer to a date.
 
-**Modules.** 1 `since` + `poll_messages` with `agent_name` on the pointer (built, opt-in, v0.12.0). Next release (cost on a Raspberry Pi measured 2026-12-25: 1.44 s for one poll), after §11.3: 2 callers without `agent_name` (multis): old `{ts, ids}` cursors carried over, a generated name inside the cursor · 3 webhook on the pointer · 4 delete the timestamp cursor code, docs, CHANGELOG.
+**Modules.** 1 `since` + `poll_messages` with `agent_name` on the pointer (built, opt-in, v0.12.0). The rest is in §11.4, after §11.3. One poll takes 1.44 s on a Raspberry Pi (Michael, 2026-12-25).
 
 ### 11.3 Planned: one agent pointer per member of a merged chat (v0.13.0)
 
@@ -375,7 +375,25 @@ no bookmark yet = Beeper's unreadCount (no request, never capped, nothing stored
 
 **Out of scope.** `list_inbox` beyond 100 chats; choosing which member a send goes through.
 
-**Modules.** 1 pointers per member · 2 merged chats visible in the `Chat` schema (`merge.chatIDs`, `mergedIntoChatID`) · then §11.2 modules 2 to 4, with the webhook also recognising sends made over stdio, and failed chats reported in the `poll_messages` response. §11.2 waits for module 1: it would otherwise bring this bug to callers without `agent_name` and to the webhook.
+**Modules.** 1 pointers per member (built) · 2 merged chats visible in the `Chat` schema as `merged_chat_ids` and `merged_into_chat_id` (built), and messages carrying their member's own network · then §11.4, which would otherwise bring this bug to callers without `agent_name` and to the webhook.
+
+### 11.4 Planned: callers without `agent_name` and the webhook on the pointer (v0.13.0)
+
+Replaces §11.2 modules 2 to 4. multis polls without `agent_name`, and so does the webhook, so both move together.
+
+**Cost decides the interval, not the design.** Measured on 2026-12-26 on the desktop container, polling every 3 s, as a share of one core: no polling 16%, today's method 22% (2 requests per poll), the pointer 41% (101 requests per poll). At 20 s the pointer should add about 4%, less than today's method at 3 s. A wait of up to 20 s is fine for a chat reply (decided 2026-12-26). So every listed chat is still asked on every poll; skipping quiet chats was considered and dropped.
+
+- **Default 20 s.** `BEEPERBOX_WEBHOOK_INTERVAL_MS` defaults to 20000 (was 10000), floor still 1000. For `poll_messages` the docs suggest 20 s. beeperbox enforces nothing: a shorter interval is the consumer's choice and cost. The CHANGELOG says so, because existing consumers that poll every few seconds will pay more.
+- **A call without `agent_name` gets a generated name,** carried inside the cursor. The caller sees no change: first call seeds from now and returns no messages, later calls return what is new.
+- **Such a cursor is never refused.** multis logs a poll error once and then retries the same cursor forever, so a refusal would stop it until someone deletes its cursor file. The cursor therefore also carries `ts`, the stamp of the newest message delivered so far (at the seed: now). If the saved state is gone, it is rebuilt from the cursor: everything stamped at or after `ts` is new, except the ids the cursor confirms. This can miss a message stamped before `ts` that arrives late, as today, but only after a loss of state.
+- **Old `{ts, ids}` cursors take the same route:** `ts` and `ids` start the state. Nothing to do for the caller.
+- **Nothing delivered, same cursor.** An idle poll returns the cursor it was given, so consumers and the webhook write nothing.
+- **Cleanup.** State of a generated name unused for 30 days is deleted (about 20 KB each). Its cursor still works, by the rule above. Named agents are never deleted, and with `agent_name` a cursor whose state is lost is still refused (decided for v0.12.0).
+- **The timestamp code is deleted,** with `gaps` and `possible_gap`, which cannot occur any more.
+
+**Go/no-go.** An existing multis cursor and an existing `webhook-state.json` (also one with a pending batch) carry over with nothing lost and nothing repeated. The CPU measurement repeated at 20 s stays at or below today's 22%.
+
+**Modules.** 1 callers without `agent_name` and the webhook · 2 sends made over stdio recognised by the webhook; failed chats reported in the `poll_messages` response · 3 nits, CHANGELOG, release.
 
 Candidates discussed, not built:
 
