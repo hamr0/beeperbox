@@ -431,12 +431,14 @@ function normalizeAttachments(raw) {
   }));
 }
 
-function normalizeMessage(raw, chat) {
+function normalizeMessage(raw, chat, accounts) {
+  // The message's own account: a merged chat's members can be on other networks.
+  const from = accounts[raw.accountID] || chat;
   return {
     id: String(raw.id),
     chat_id: raw.chatID || chat?.id || null,
-    network: chat?.network || 'unknown',
-    network_label: chat?.network_label || 'Unknown',
+    network: from?.network || 'unknown',
+    network_label: from?.network_label || 'Unknown',
     sender: {
       id: raw.senderID || null,
       name: raw.senderName || null,
@@ -924,7 +926,7 @@ async function pollChats(args) {
     ? [await beeperFetch(`/v1/chats/${encodeURIComponent(args.chat_id)}`)]
     : unwrapList(await beeperFetch('/v1/chats?limit=100'), 'chats');
   // `pointers` is internal (for agent_name): a poll never returns these objects.
-  return raw.map((c) => ({ ...normalizeChat(c, accounts), pointers: mergedMembers(c) || [c.id] }));
+  return { accounts, chats: raw.map((c) => ({ ...normalizeChat(c, accounts), pointers: mergedMembers(c) || [c.id] })) };
 }
 
 async function pollMessages(args) {
@@ -939,7 +941,7 @@ async function pollMessages(args) {
   // its cursors. (Residual: a chat with more than 100 new messages between two
   // polls is only flagged in `gaps`. Documented in the GUIDE.)
   const fetchLimit = 100;
-  const chats = await pollChats(args);
+  const { accounts, chats } = await pollChats(args);
 
   // Seed (no cursor): return the current high-water mark and NO backlog,
   // so the caller "starts watching from now". This is the half of the
@@ -966,7 +968,7 @@ async function pollMessages(args) {
       if (c.last_message_at !== maxTs) continue;
       // max 1: just the newest page, in one request.
       const { items: mlist } = await fetchMessages(c.id, 1);
-      for (const m of mlist.map((x) => normalizeMessage(x, c))) {
+      for (const m of mlist.map((x) => normalizeMessage(x, c, accounts))) {
         if (m.timestamp === maxTs) ids.push(String(m.id));
       }
     }
@@ -985,7 +987,7 @@ async function pollMessages(args) {
     // Strictly older, so same-millisecond ties at the cursor stay in scope.
     const { items: mlist } = await fetchMessages(c.id, fetchLimit, { reached: (p) => p.some((m) => m.timestamp && m.timestamp < cur.ts) });
     let allAfter = mlist.length > 0;
-    for (const m of mlist.map((x) => normalizeMessage(x, c))) {
+    for (const m of mlist.map((x) => normalizeMessage(x, c, accounts))) {
       if (isAfterCursor(m, cur)) fresh.push(m);
       else allAfter = false;
     }
@@ -1268,7 +1270,8 @@ async function pollAgentMessages(args) {
   }
 
   // One entry per pointer: a merged chat has one per member.
-  const queue = (await pollChats(args)).flatMap((chat) => chat.pointers.map((id) => ({ id, chat })));
+  const { accounts, chats } = await pollChats(args);
+  const queue = chats.flatMap((chat) => chat.pointers.map((id) => ({ id, chat })));
   const fresh = [];
   const pointerOf = new Map(); // message → the chat id its pointer is kept under
   let more = false;
@@ -1277,7 +1280,7 @@ async function pollAgentMessages(args) {
       try {
         const r = await agentNewMessages(q.id, name);
         for (const m of r.items) {
-          const msg = normalizeMessage(m, q.chat);
+          const msg = normalizeMessage(m, q.chat, accounts);
           pointerOf.set(msg, q.id);
           fresh.push(msg);
         }
@@ -1369,7 +1372,7 @@ async function callTool(name, args) {
       // Beeper returns newest first; reverse so oldest comes first within the page
       // (more natural for an LLM building a conversation thread).
       const page = list.slice(0, limit);
-      const msgs = page.map((m) => normalizeMessage(m, chat)).reverse();
+      const msgs = page.map((m) => normalizeMessage(m, chat, accounts)).reverse();
       // Read up to the newest message, whatever the limit: bookmark one page
       // back (Beeper's own cursor) plus every id on that newest page, so a
       // same-second arrival is still after the cursor and not yet read.
@@ -1425,7 +1428,7 @@ async function callTool(name, args) {
       }
       const msgs = items.slice(0, limit).map((m) => {
         const chat = normalizedChats[m.chatID] || { network: 'unknown', network_label: 'Unknown' };
-        return normalizeMessage(m, chat);
+        return normalizeMessage(m, chat, accounts);
       });
       return applyEchoTags(msgs, Date.now());
     }

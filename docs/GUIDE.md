@@ -555,7 +555,7 @@ Chat:
 Message:
   id               stable message identifier
   chat_id          the chat this message belongs to (always present, no second lookup)
-  network          machine slug (same as Chat)
+  network          machine slug of the message's own account (in a merged chat it can differ from the chat's)
   network_label    human name (same as Chat)
   sender           { id, name, is_self }   # is_self = sent by my account from ANY client
   text             message body (or "[MEDIA]" / "[non-text]" for non-text types)

@@ -2668,6 +2668,71 @@ for (const tool of ['list_inbox', 'list_unread', 'get_chat']) {
   }));
 }
 
+// ── a message's network is its own account's (merged chats mix them) ──
+// M is a Beeper-account chat merging a WhatsApp member and a Telegram one.
+function twoNetworks() {
+  const b = mergedBeeper();
+  b.extra.set('M', { accountID: 'matrix' });
+  const inner = global.fetch;
+  global.fetch = async (url) => {
+    const u = new URL(String(url));
+    const reply = (body) => ({ ok: true, status: 200, text: async () => JSON.stringify(body) });
+    if (u.pathname === '/v1/accounts') {
+      b.calls.push(u.pathname);
+      return reply([acct('matrix', 'Beeper (Matrix)'), acct('wa', 'WhatsApp'), acct('tg', 'Telegram')]);
+    }
+    if (u.pathname === '/v1/messages/search') {
+      // one hit filed under the merged chat, one under a chat the response does not describe
+      const hits = [b.chats.get('A').at(-1), b.chats.get('B').at(-1)];
+      return reply({ items: [{ ...hits[0], chatID: 'M' }, hits[1]], chats: { M: { id: 'M', accountID: 'matrix' } } });
+    }
+    return inner(url);
+  };
+  return b;
+}
+const nets = (msgs) => msgs.map((m) => [m.network, m.network_label]);
+const MX = ['matrix', 'Beeper (Matrix)'];
+const WA = ['whatsapp', 'WhatsApp'];
+const TG = ['telegram', 'Telegram'];
+
+for (const [what, get] of [
+  ['read_chat', () => S.callTool('read_chat', { chat_id: 'M' })],
+  ['poll_messages with agent_name', async () => (await poll()).messages],
+  ['poll_messages', async () => (await S.pollMessages({ cursor: S.encodeCursor({ ts: new Date(SINCE).toISOString(), ids: [] }) })).messages],
+  ['search_messages', () => S.callTool('search_messages', { query: 't' })],
+]) {
+  agentTest(`message network: ${what} on a merged chat names each member's own account`, async () => {
+    const b = twoNetworks();
+    used();
+    b.add('A', later(1), { accountID: 'wa' });
+    b.add('B', later(2), { accountID: 'tg' });
+    const msgs = (await get()).filter((m) => Date.parse(m.timestamp) >= SINCE);
+    assert.deepEqual(nets(msgs), [WA, TG]);
+  });
+}
+
+agentTest('message network: a missing or unknown accountID falls back to the chat\'s', async () => {
+  const b = twoNetworks();
+  b.add('A', later(1));
+  b.add('B', later(2), { accountID: 'gone-account' });
+  const msgs = (await S.callTool('read_chat', { chat_id: 'M' })).slice(-2);
+  assert.deepEqual(nets(msgs), [MX, MX]);
+});
+
+agentTest('message network: an ordinary chat reads the same, with the same requests', async () => {
+  const b = logBeeper();
+  b.add('c1', later(1), { accountID: 'matrix' });
+  used();
+  assert.deepEqual(nets(await S.callTool('read_chat', { chat_id: 'c1' })), [['beeper', 'Beeper']]);
+  assert.deepEqual(sorted(b.calls), ['/v1/accounts', '/v1/chats/c1', '/v1/chats/c1/messages']);
+  for (const o of [{ agent_name: 'a' }, { cursor: S.encodeCursor({ ts: new Date(SINCE).toISOString(), ids: [] }) }]) {
+    S._resetAccountCache();
+    b.calls.length = 0;
+    assert.deepEqual(nets((await S.pollMessages(o)).messages), [['beeper', 'Beeper']]);
+    assert.deepEqual(sorted(b.calls), ['/v1/accounts', '/v1/chats/c1/messages', '/v1/chats?limit=100']);
+  }
+});
+
 // Known gap: at the first look a chat is read newest-first and the walk stops at
 // a page that is all history, so messages under late-loaded history are missed.
 test('agent poll: new messages under late-loaded history in a chat with no cursor yet', { todo: 'open: no sound stop rule' }, () => withLedger(async () => {

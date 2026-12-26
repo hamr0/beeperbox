@@ -312,7 +312,7 @@ Two normalized shapes. Learn them once and every tool returns the same thing.
 |---|---|
 | `id` | Message ID. Needed for `react_to_message`. |
 | `chat_id` | Parent chat ID. **Always present on every Message**, even in `search_messages` hits — no second lookup to ground. |
-| `network` / `network_label` | Same as `Chat`. Propagated so the LLM can branch per-platform without re-fetching the chat. |
+| `network` / `network_label` | Same meaning as on `Chat`, taken from the message's own account, so in a merged chat it can differ from the chat's (the chat's is used if the message names no known account). Propagated so the LLM can branch per-platform without re-fetching the chat. |
 | `sender.is_self` | True if the **Beeper account** sent this message — **from any client**, including the human owner typing on their phone. Distinguishes "from my account" from "from someone else". **Not an echo-guard** (see `source`). |
 | `text` | Message body. For non-text messages (media, voice, etc.) this is `"[MEDIA]"` or `"[<type>]"`. |
 | `type` | `"TEXT"`, `"MEDIA"`, etc. |
