@@ -128,7 +128,7 @@ The full upstream `/v1/*` API, reachable on `:23373` with `Authorization: Bearer
 A single-file, zero-dependency Node server wrapping the raw API. Two interchangeable transports in one process, selected at startup:
 
 - **HTTP** (default, always on): JSON-RPC 2.0 over POST on `:23375`. For remote agents, cross-container setups, cloud runtimes.
-- **stdio** (on demand): newline-delimited JSON-RPC over stdin/stdout (stdout reserved for protocol, logs to stderr), via `docker exec -i -e XDG_CONFIG_HOME=/root/.config/beeperbox-stdio beeperbox node /opt/mcp/server.js --stdio` (here `beeperbox` is the default container name — use your `BEEPERBOX_CONTAINER_NAME` if you overrode it for a multi-instance host). For local MCP clients (Claude Code, Cursor, Cline, Continue, bareagent).
+- **stdio** (on demand): newline-delimited JSON-RPC over stdin/stdout (stdout reserved for protocol, logs to stderr), via `docker exec -i beeperbox node /opt/mcp/server.js --stdio` (here `beeperbox` is the default container name — use your `BEEPERBOX_CONTAINER_NAME` if you overrode it for a multi-instance host). For local MCP clients (Claude Code, Cursor, Cline, Continue, bareagent).
 
 Both transports also run **standalone in lite mode** — `npx beeperbox` (HTTP) or `npx beeperbox --stdio` — against a Beeper Desktop the user supplies, with no container. It is the same file, so the tool surface and version are identical; a startup preflight (§5.3) replaces the container's healthcheck as the boot sanity check.
 
@@ -355,7 +355,7 @@ no bookmark yet = Beeper's unreadCount (no request, never capped, nothing stored
 
 **Modules.** 1 `since` + `poll_messages` with `agent_name` on the pointer (built, opt-in, v0.12.0). The rest is in §11.4, after §11.3. One poll takes 1.44 s on a Raspberry Pi (Michael, 2026-12-25).
 
-### 11.3 Built, not released: one agent pointer per member of a merged chat (v0.13.0)
+### 11.3 Built: one agent pointer per member of a merged chat (v0.13.0)
 
 **Problem.** v0.12.0 saves one pointer on the merged chat and uses Beeper's cursor for it as if it were a normal chat's. For a merged chat Beeper returns the same value as `oldestCursor` and `newestCursor`: one position per member for each direction, and `after` reads the newest half. Saving `oldestCursor` at first look therefore skips what is new. Reproduced on 2026-12-26 with Beeper 4.3.448's own merged paging code behind a fake API, against the released server; a normal chat passed the first two as control:
 
@@ -387,7 +387,7 @@ no bookmark yet = Beeper's unreadCount (no request, never capped, nothing stored
 
 **Modules.** 1 pointers per member (built) · 2 merged chats visible in the `Chat` schema as `merged_chat_ids` and `merged_into_chat_id` and messages carrying their member's own network (built) · then §11.4, which would otherwise bring this bug to callers without `agent_name` and to the webhook.
 
-### 11.4 Built, not released: callers without `agent_name` and the webhook on the pointer (v0.13.0)
+### 11.4 Built: callers without `agent_name` and the webhook on the pointer (v0.13.0)
 
 Replaces §11.2 modules 2 to 4. multis polls without `agent_name`, and so does the webhook, so both move together.
 
