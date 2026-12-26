@@ -2641,6 +2641,33 @@ agentTest('control: a 500 from a member, or a 404 from a chat that is not one, s
   }
 });
 
+// ── merged chats in the Chat schema (PRD §11.3 module 2) ─────────
+const PLAIN_KEYS = ['id', 'title', 'network', 'network_label', 'is_group', 'is_note_to_self', 'last_message_at', 'unread_count', 'marked_unread'];
+for (const tool of ['list_inbox', 'list_unread', 'get_chat']) {
+  test(`merged schema: ${tool} shows merged_chat_ids / merged_into_chat_id, and neither key on any other chat`, () => withLedger(async () => {
+    S._resetAccountCache();
+    const u = { unreadCount: 1 };
+    const calls = stubAgent({ chats: [
+      chatRaw({ ...u, id: 'M', merge: { chatIDs: ['A', 'X'], defaultChatID: 'A' } }),
+      chatRaw({ ...u, id: 'A', mergedIntoChatID: 'M' }),
+      chatRaw({ ...u, id: 'c1' }),
+      chatRaw({ ...u, id: 'e', merge: { chatIDs: [] } }),
+    ] });
+    const out = tool === 'get_chat'
+      ? await Promise.all(['M', 'A', 'c1', 'e'].map((id) => S.callTool(tool, { chat_id: id })))
+      : await S.callTool(tool, {});
+    assert.deepEqual(out.map((c) => c.id), ['M', 'A', 'c1', 'e']);
+    const [merged, member, plain, empty] = out;
+    assert.deepEqual(Object.keys(merged), [...PLAIN_KEYS, 'merged_chat_ids']);
+    assert.deepEqual(merged.merged_chat_ids, ['A', 'X']);
+    assert.deepEqual(Object.keys(member), [...PLAIN_KEYS, 'merged_into_chat_id']);
+    assert.equal(member.merged_into_chat_id, 'M');
+    assert.deepEqual(Object.keys(plain), PLAIN_KEYS);
+    assert.deepEqual(Object.keys(empty), PLAIN_KEYS);
+    assert.deepEqual(calls.filter((c) => c !== 'GET /v1/accounts').length, tool === 'get_chat' ? 4 : 1, 'no extra requests');
+  }));
+}
+
 // Known gap: at the first look a chat is read newest-first and the walk stops at
 // a page that is all history, so messages under late-loaded history are missed.
 test('agent poll: new messages under late-loaded history in a chat with no cursor yet', { todo: 'open: no sound stop rule' }, () => withLedger(async () => {

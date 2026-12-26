@@ -537,6 +537,11 @@ Chat:
   last_message_at  ISO 8601 timestamp of the most recent activity
   unread_count     integer
   marked_unread    boolean (manually flagged unread; list_unread includes these)
+  merged_chat_ids  only on a merged chat (one person's chats grouped by Beeper): the member chat ids. A listed id can be
+                   a chat that isn't on this device (get_chat on it fails with a 404)
+  merged_into_chat_id   only on a member of a merged chat: the merged chat's id. list_inbox / list_unread show the merged
+                   chat instead of its members, so you see this on get_chat with a member id (e.g. the chat_id
+                   send_message returns, or one on a message in a merged chat). Both fields need Beeper 4.3.104 or later
   agent_unread_count    integer (get_chat / list_unread, only when you pass agent_name): YOUR unread count, independent of the
                         human's Beeper read state. Opt-in: agent_name is an optional argument of list_unread / get_chat / read_chat /
                         poll_messages.

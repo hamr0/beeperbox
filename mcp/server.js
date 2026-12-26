@@ -465,6 +465,7 @@ function normalizeChat(raw, accounts) {
   // Catches Beeper's native Note-to-self AND each platform's saved-messages
   // chat (Telegram "Saved Messages", WhatsApp "Send to yourself", etc.).
   const isNoteToSelf = raw.participants?.total === 1 && participants[0]?.isSelf === true;
+  const members = mergedMembers(raw);
   return {
     id: raw.id,
     title: raw.title || '(untitled)',
@@ -475,6 +476,9 @@ function normalizeChat(raw, accounts) {
     last_message_at: raw.lastActivity || null,
     unread_count: raw.unreadCount || 0,
     marked_unread: raw.isMarkedUnread === true,
+    // Only on a merged chat / on a member of one; absent everywhere else.
+    ...(members && { merged_chat_ids: members }),
+    ...(raw.mergedIntoChatID && { merged_into_chat_id: raw.mergedIntoChatID }),
   };
 }
 
@@ -766,7 +770,7 @@ const TOOLS = [
   },
   {
     name: 'get_chat',
-    description: 'Fetch metadata for one specific chat by ID. Returns the same Chat schema as list_inbox so the caller does not need to learn a second shape. Use this when you have a chat ID from a previous call (e.g. from list_inbox or search_messages) and need its current state — most often to check unread_count, last_message_at, or title before replying. unread_count is Beeper\'s own unread state. Opt-in: pass agent_name to also get agent_unread_count, counted from your own read pointer (messages from others, reactions excluded, since your own read_chat or confirmed poll_messages; the human reading does not change it); until one of those has set your pointer for the chat it shows Beeper\'s unread count. agent_unread_capped:true means the count is a lower bound.',
+    description: 'Fetch metadata for one specific chat by ID. Returns the same Chat schema as list_inbox so the caller does not need to learn a second shape. Use this when you have a chat ID from a previous call (e.g. from list_inbox or search_messages) and need its current state — most often to check unread_count, last_message_at, or title before replying. unread_count is Beeper\'s own unread state. Opt-in: pass agent_name to also get agent_unread_count, counted from your own read pointer (messages from others, reactions excluded, since your own read_chat or confirmed poll_messages; the human reading does not change it); until one of those has set your pointer for the chat it shows Beeper\'s unread count. agent_unread_capped:true means the count is a lower bound. A result with merged_into_chat_id is one member of a merged chat: use that id for the whole conversation.',
     inputSchema: {
       type: 'object',
       properties: {
