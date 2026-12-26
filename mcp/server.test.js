@@ -610,14 +610,15 @@ test('webhook: a --stdio process does not start the loop (HTTP transport only)',
     stdio: ['pipe', 'ignore', 'pipe'],
   });
   let err = '';
+  child.stderr.on('data', (d) => { err += d; });
   try {
-    // The startup lines are written in one tick; wait for the first, then let the rest arrive.
+    // With stdin closed the process exits by itself unless the loop (a timer) is
+    // running. 'close' comes after stderr is drained, so no startup line is still
+    // on its way when we look.
     await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`stdio server never became ready: ${err}`)), 10000);
-      child.stderr.on('data', (d) => {
-        err += d;
-        if (err.includes('stdio transport ready')) { clearTimeout(timer); setTimeout(resolve, 300); }
-      });
+      const timer = setTimeout(() => reject(new Error(`stdio server did not exit: ${err}`)), 10000);
+      child.on('close', () => { clearTimeout(timer); resolve(); });
+      child.stdin.end();
     });
     assert.doesNotMatch(err, /webhook on:/);
     assert.match(err, /webhook: not started in --stdio mode/);
