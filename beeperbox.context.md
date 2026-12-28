@@ -378,7 +378,7 @@ beeperbox MCP extends the JSON-RPC 2.0 error codes with Beeper-specific codes in
 | Code | Meaning |
 |---|---|
 | `-32700` | JSON parse error (malformed request body) |
-| `-32600` | Invalid request: not a JSON object, `jsonrpc` not `"2.0"`, body too large, or refused by the HTTP guard |
+| `-32600` | Invalid request: not a JSON object (a batch array is not supported and gets no reply), `jsonrpc` not `"2.0"`, body too large, or refused by the HTTP guard |
 | `-32601` | Method not found / tool not found |
 | `-32602` | Invalid params (missing required arg, or wrong type) |
 | `-32603` | Internal error (unhandled exception) |
