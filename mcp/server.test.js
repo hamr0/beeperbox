@@ -2821,6 +2821,16 @@ agentTest('poll without agent_name: a merged chat delivers each member message o
   assert.deepEqual([...idsOf(first), ...(await drainBare(first.cursor, { limit: 2 })).got], want);
 });
 
+agentTest('poll without agent_name: a cursor over both caps is trimmed, so the next poll accepts it', async () => {
+  const b = logBeeper();
+  // 101 pointers with 41 ids each: 99 chats plus a merged one with two members.
+  const ids = [...Array.from({ length: 99 }, (_, i) => `c${i}`), 'A', 'B'];
+  for (const id of ids) for (let i = 0; i < 41; i++) b.add(id, SINCE);
+  b.merges.set('M', ['A', 'B']);
+  const seed = await bare();
+  await assert.doesNotReject(bare(seed.cursor));
+});
+
 agentTest('cleanup: a generated name unused for 30 days goes; a used one and a named agent stay', async () => {
   const b = logBeeper();
   history(b, 'c1');
