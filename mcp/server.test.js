@@ -1720,6 +1720,20 @@ test('bookmark store: list_unread, get_chat, read_chat and poll_messages take an
   }
 });
 
+test('mcp: a JSON null request is answered with -32600 and the server keeps serving', () => {
+  const { status, stdout } = require('node:child_process').spawnSync(process.execPath, [path.join(__dirname, 'server.js'), '--stdio'], {
+    input: 'null\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n',
+    env: { ...process.env, BEEPERBOX_PREFLIGHT: '0', BEEPERBOX_WEBHOOK_URL: '' },
+    encoding: 'utf8',
+    timeout: 30000,
+  });
+  assert.equal(status, 0);
+  const [bad, next] = stdout.trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(bad.id, null);
+  assert.equal(bad.error.code, -32600);
+  assert.equal(next.id, 2);
+});
+
 // ── agent bookmarks (PRD §11.1 module 3): read_chat sets, send does not ──
 const read = (args) => S.callTool('read_chat', { chat_id: 'c1', agent_name: 'a', ...args });
 
