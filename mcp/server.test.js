@@ -531,6 +531,42 @@ for (const mode of ['inbox', 'chat_id']) {
   }));
 }
 
+// ── replies and reactions: Beeper's linkedMessageID and reactions[] ──
+const linked = () => ({
+  plain: pm('plain', T1),
+  reply: { ...pm('reply', T1), linkedMessageID: 'plain' },
+  reaction: { ...pm('reaction', T1), type: 'REACTION', text: undefined, linkedMessageID: 'plain' },
+});
+const reactionList = [
+  { id: 'u1x', reactionKey: '👍', participantID: 'u1', emoji: true },
+  { id: 'u2x', reactionKey: 'partyparrot', participantID: 'u2', emoji: false, imgURL: 'mxc://h/parrot' },
+];
+for (const tool of ['read_chat', 'poll_messages']) {
+  const output = async () => {
+    const { plain, reply, reaction } = linked();
+    const state = { chats: [{ id: 'c1', title: 'one', accountID: 'matrix', lastActivity: T1 }], msgs: { c1: [pm('old', T0)] } };
+    stubBeeper(state);
+    const seed = tool === 'poll_messages' ? await S.pollMessages({}) : null;
+    state.msgs.c1 = [reaction, reply, { ...plain, reactions: reactionList }, ...state.msgs.c1];
+    const list = seed ? (await S.pollMessages({ cursor: seed.cursor })).messages : await S.callTool('read_chat', { chat_id: 'c1' });
+    return Object.fromEntries(list.map((m) => [m.id, m]));
+  };
+  test(`${tool}: reply_to is Beeper's linkedMessageID on a reply, null without one`, seededAt(T1, async () => {
+    const out = await output();
+    assert.equal(out.reply.reply_to, 'plain');
+    assert.equal(out.plain.reply_to, null);
+  }));
+  test(`${tool}: a REACTION message points reply_to at the message reacted to`, seededAt(T1, async () => {
+    const { reaction } = await output();
+    assert.deepEqual([reaction.type, reaction.text, reaction.reply_to], ['REACTION', '[REACTION]', 'plain']);
+  }));
+  test(`${tool}: reactions are Beeper's array unchanged, [] without one`, seededAt(T1, async () => {
+    const out = await output();
+    assert.deepEqual(out.plain.reactions, reactionList);
+    assert.deepEqual(out.reply.reactions, []);
+  }));
+}
+
 test('pollMessages seed (fetch failure): a failing chat does not fail the seed, and its history is not replayed', seededAt(T1, async () => {
   const mk = (chat, id, ts) => ({ id, chatID: chat, timestamp: ts, text: id, type: 'TEXT' });
   const state = {

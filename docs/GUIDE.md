@@ -562,7 +562,8 @@ Message:
   type             "TEXT" | "MEDIA" | ...
   attachments      array of { type, file_name, mime_type, src_url, size, is_voice_note }; [] when none
   timestamp        ISO 8601
-  reply_to         parent message id if this is a reply, else null
+  reply_to         id of the message replied to (on a REACTION message: reacted to), else null
+  reactions        Beeper's array of { id, reactionKey, participantID, emoji, imgURL? }; [] when none
   source           "api" if THIS beeperbox sent it (send_message/note_to_self), else "external"
   client_tag       the client_tag passed at send time, echoed back; else null
 ```

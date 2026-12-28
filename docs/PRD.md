@@ -154,7 +154,7 @@ Both transports also run **standalone in lite mode** — `npx beeperbox` (HTTP) 
 ```
 Chat:    { id, title, network, network_label, is_group, is_note_to_self, last_message_at, unread_count, marked_unread }
          (+ agent_unread_count, agent_unread_capped on get_chat / list_unread when agent_name is passed)
-Message: { id, chat_id, network, network_label, sender{id,name,is_self}, text, type, attachments[], timestamp, reply_to, source, client_tag }
+Message: { id, chat_id, network, network_label, sender{id,name,is_self}, text, type, attachments[], timestamp, reply_to, reactions[], source, client_tag }
 ```
 
 Every chat and message carries both `network` (machine slug: `whatsapp`, `telegram`, …) and `network_label` (human: `"WhatsApp"`, …), normalized off `/v1/accounts` with chat-bridge-ID parsing as fallback. The **note-to-self vs inbox split** is a core design invariant: the agent's command channel must never pollute customer conversations, and customer inbox views must never surface the agent's own notes.

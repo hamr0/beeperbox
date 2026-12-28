@@ -410,7 +410,8 @@ function normalizeAccount(a) {
 //   timestamp     → ISO 8601
 //   text          → message body (when type === 'TEXT')
 //   type          → 'TEXT' | 'MEDIA' | etc.
-//   replyTo       → optional, parent message id
+//   linkedMessageID → optional, message replied to (on type 'REACTION': message reacted to)
+//   reactions     → optional, [{id, reactionKey, participantID, emoji, imgURL?}] on the target message
 
 // Map Beeper's raw message `attachments[]` into a normalized shape MCP clients
 // can act on. Pure passthrough of the fields that already ride the raw message
@@ -450,7 +451,8 @@ function normalizeMessage(raw, chat, accounts) {
     // agent could see "[MEDIA]" but never reach the file. Always an array.
     attachments: normalizeAttachments(raw),
     timestamp: raw.timestamp || null,
-    reply_to: raw.replyTo || raw.reply_to || null,
+    reply_to: raw.linkedMessageID || null,
+    reactions: raw.reactions || [],
     // Echo-guard origin. Defaults assume "not sent through this beeperbox";
     // applyEchoTags() upgrades to source:'api' (+ client_tag) for messages
     // the send_message / note_to_self tools recorded. See the sent-ledger

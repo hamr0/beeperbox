@@ -307,6 +307,7 @@ Two normalized shapes. Learn them once and every tool returns the same thing.
   "attachments": [],
   "timestamp": "2026-04-13T09:30:00Z",
   "reply_to": null,
+  "reactions": [],
   "source": "external",
   "client_tag": null
 }
@@ -321,7 +322,8 @@ Two normalized shapes. Learn them once and every tool returns the same thing.
 | `text` | Message body. For non-text messages (media, voice, etc.) this is `"[MEDIA]"` or `"[<type>]"`. |
 | `type` | `"TEXT"`, `"MEDIA"`, etc. |
 | `attachments` | Array of the message's files, `[]` when none. Each: `{type, file_name, mime_type, src_url, size, is_voice_note}`. `src_url` (an `mxc://` / `localmxc://` URL, or a `file://` URL inside Beeper's media cache once the file is downloaded locally) is the download reference — pass it to `download_asset` to pull the bytes. For a `MEDIA` message this is the only way to reach the file (`text` is just `"[MEDIA]"`). |
-| `reply_to` | Parent message ID if this is a reply, else `null`. |
+| `reply_to` | Beeper's `linkedMessageID`: the message replied to, or on a `type: "REACTION"` message the message reacted to; else `null`. |
+| `reactions` | Beeper's array of reactions on this message, unchanged, `[]` when none. Each: `{id, reactionKey, participantID, emoji, imgURL?}`; `emoji` is `true` when `reactionKey` is an emoji, `participantID` is the same ID as `sender.id`. A `REACTION` message carries no emoji itself. Limit: Beeper does not create a `REACTION` message for every reaction (observed on WhatsApp: none for other people's reactions to other people's messages in groups), so `poll_messages` does not report those; they show only here, on the target message (read it with `read_chat`). A removed reaction disappears from this array without a new message; its own `REACTION` message then has `reply_to: null`. |
 | `source` | **`"api"`** if *this* beeperbox sent the message via `send_message` / `note_to_self`; **`"external"`** otherwise. This — not `is_self` — is the echo-guard: on one account both the owner's own typed messages and the agent's API replies are `is_self: true`, so only `source` can tell "I sent this programmatically" from "the human owner sent this". Skip `source === "api"` in a poll loop; process `"external"` (the owner's own Note-to-self commands included). |
 | `client_tag` | The `client_tag` passed to `send_message` / `note_to_self` for this message, echoed back, else `null`. An idempotency key the agent can correlate to a specific send. |
 
