@@ -378,7 +378,7 @@ beeperbox MCP extends the JSON-RPC 2.0 error codes with Beeper-specific codes in
 | Code | Meaning |
 |---|---|
 | `-32700` | JSON parse error (malformed request body) |
-| `-32600` | Invalid request (missing/wrong `jsonrpc` version) |
+| `-32600` | Invalid request: not a JSON object, `jsonrpc` not `"2.0"`, body too large, or refused by the HTTP guard |
 | `-32601` | Method not found / tool not found |
 | `-32602` | Invalid params (missing required arg, or wrong type) |
 | `-32603` | Internal error (unhandled exception) |
@@ -583,7 +583,7 @@ beeperbox is pre-1.0. Real-world usage notes:
 - **No rate limiting.** Your code is responsible for pacing. Beeper's underlying bridges have their own rate limits (WhatsApp is the strictest — expect 429s under heavy sending).
 - **No message delivery guarantees.** `send_message` returns a `pendingMessageID` immediately — actual delivery depends on the bridge. Poll `read_chat` or wait a few seconds before reacting to assume success.
 - **Persistent login.** The container's `/root/.config` volume holds the Beeper Desktop session. Back it up if you care about not re-logging in.
-- **Restart behavior.** The compose file sets `restart: unless-stopped` + a healthcheck that probes through the socat forwarder. Process death triggers restart immediately; API hangs are caught by the healthcheck within ~100s.
+- **Restart behavior.** The entrypoint relaunches Beeper if it exits (checked every 10s), or if its API, having been up, fails six checks in a row (about 60s). The compose file's `restart: unless-stopped` acts when the container exits, not when the healthcheck (which probes the API through the socat forwarder) marks it `unhealthy`. An API that accepts connections but never answers stalls the entrypoint's check, and a dead MCP process is neither relaunched nor seen by the healthcheck: in both cases run `docker restart beeperbox`.
 - **Security.** Published ports are bound to `127.0.0.1` only by default. For remote access use SSH tunneling, Tailscale/Wireguard, or a TLS reverse proxy with auth. The MCP HTTP transport additionally validates `Host`/`Origin` (DNS-rebinding defense, always on) and can require a bearer token via `MCP_AUTH_TOKEN` — set it before exposing `:23375` beyond loopback. noVNC (`:6080`) can require a password via `VNC_PASSWORD` (unset = password-less, in which case it must stay loopback-only). The container runs with `no-new-privileges` to block setuid escalation. See [docs/GUIDE.md](docs/GUIDE.md) for patterns.
 
 ## Version compatibility
