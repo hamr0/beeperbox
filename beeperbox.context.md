@@ -203,6 +203,8 @@ while (true) {
 
 **Includes your own messages on purpose.** `sender.is_self` may be `true` — the owner messaging themselves in Note to self is a real inbound signal (often the command channel for an assistant). **To stop an agent from answering its own sends, branch on `source`, not `is_self`** (see the Message schema below): `source: "api"` means *this* beeperbox sent it via `send_message`/`note_to_self` — skip it; `source: "external"` is everything else, the human owner's own messages included.
 
+**Reactions arrive as messages too** (`type: "REACTION"`, `reply_to` = the message reacted to, the emoji in that message's `reactions`). One your agent added with `react_to_message` comes back as `source: "external"`, so check `type` before answering or reacting, or the agent can react to its own reaction. Not every reaction brings a message (see `reactions` under the Message schema).
+
 **Bounds (same as the rest of the API):** the inbox scan only sees Beeper's live-synced ~20 most-active chats (pin or `search_messages` for the long tail). `has_more: true` means there are *immediately fetchable* messages beyond this page — keep polling (the cursor advances) until it's `false`, then sleep.
 
 ### `send_message`
