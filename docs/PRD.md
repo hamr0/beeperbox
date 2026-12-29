@@ -274,6 +274,7 @@ beeperbox is a single-tenant container that holds a credential (`BEEPER_TOKEN`) 
 | 0.11.0 | 2026-12-02 | `keep_unread` on `send_message`; the agent's own unread count (#48). |
 | 0.12.0 | 2026-12-25 | Agent read state is opt-in (`agent_name`) and uses Beeper's cursors; `keep_unread` fix for merged chats. |
 | 0.13.0 | 2026-12-26 | One read pointer per member of a merged chat (#48); all polls and the webhook use Beeper's cursors; `gaps` removed; webhook default 20 s. |
+| 0.14.0 | 2026-12-29 | `reactions` on every message and `reply_to` fixed (#58, #59); a dead MCP server and a hung Beeper are recovered; `null` request crash and shutdown fixes. |
 
 ---
 
