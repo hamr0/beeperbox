@@ -67,7 +67,8 @@ services:
       BEEPERBOX_WEBHOOK_INTERVAL_MS: ${BEEPERBOX_WEBHOOK_INTERVAL_MS:-}
       BEEPERBOX_WEBHOOK_MODE: ${BEEPERBOX_WEBHOOK_MODE:-}
       # Relaunching a dead or hung Beeper / MCP server (see docs/GUIDE.md). Empty
-      # = the defaults: on (0 turns it off), check every 10s, 6 failed checks.
+      # = the defaults: on, check every 10s, 6 failed checks. Any SUPERVISE value
+      # other than 1 turns it off, `true` included.
       BEEPERBOX_SUPERVISE: ${BEEPERBOX_SUPERVISE:-}
       BEEPERBOX_SUPERVISE_INTERVAL: ${BEEPERBOX_SUPERVISE_INTERVAL:-}
       BEEPERBOX_SUPERVISE_API_GRACE: ${BEEPERBOX_SUPERVISE_API_GRACE:-}

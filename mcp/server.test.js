@@ -589,26 +589,33 @@ test('pollMessages seed (fetch failure): a failing chat does not fail the seed, 
   assert.deepEqual((await S.pollMessages({ cursor: seed.cursor })).messages.map((m) => m.id), ['b-new']);
 }));
 
-// ── bearer-token guard: accept/reject matrix over real HTTP ────────
-// Pins the accept/reject behaviour of the MCP_AUTH_TOKEN check (exact match on
-// `Bearer <token>`, nothing else) so swapping the comparison for a
-// constant-time one cannot change who gets in. Real child server, no stubs.
-test('bearer guard: only the exact `Bearer <token>` header is accepted (401 for everything else, incl. other lengths and no header)', async () => {
+// Run fn(port) against a real child server listening on a free port.
+async function withHttpServer(label, env, fn) {
   const { spawn } = require('node:child_process');
   const net = require('node:net');
   const port = await new Promise((resolve) => {
     const srv = net.createServer().listen(0, '127.0.0.1', () => { const p = srv.address().port; srv.close(() => resolve(p)); });
   });
   const child = spawn(process.execPath, [path.join(__dirname, 'server.js')], {
-    env: { ...process.env, MCP_PORT: String(port), MCP_AUTH_TOKEN: 'ci-secret', BEEPERBOX_PREFLIGHT: '0', BEEPER_TOKEN: 'test-token' },
+    env: { ...process.env, MCP_PORT: String(port), BEEPERBOX_PREFLIGHT: '0', BEEPER_TOKEN: 'test-token', ...env },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
   try {
     await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('bearer-guard test server never logged "listening"')), 5000);
+      const timer = setTimeout(() => reject(new Error(`${label} test server never logged "listening"`)), 5000);
       child.stdout.on('data', (d) => { if (String(d).includes('listening')) { clearTimeout(timer); resolve(); } });
-      child.on('exit', (c) => reject(new Error(`bearer-guard test server exited early (${c})`)));
+      child.on('exit', (c) => reject(new Error(`${label} test server exited early (${c})`)));
     });
+    await fn(port);
+  } finally { child.kill(); }
+}
+
+// ── bearer-token guard: accept/reject matrix over real HTTP ────────
+// Pins the accept/reject behaviour of the MCP_AUTH_TOKEN check (exact match on
+// `Bearer <token>`, nothing else) so swapping the comparison for a
+// constant-time one cannot change who gets in. Real child server, no stubs.
+test('bearer guard: only the exact `Bearer <token>` header is accepted (401 for everything else, incl. other lengths and no header)', async () => {
+  await withHttpServer('bearer-guard', { MCP_AUTH_TOKEN: 'ci-secret' }, async (port) => {
     const status = async (headers) => (await fetch(`http://127.0.0.1:${port}/`, {
       method: 'POST', headers, body: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
     })).status;
@@ -626,28 +633,14 @@ test('bearer guard: only the exact `Bearer <token>` header is accepted (401 for 
     for (const [name, headers, want] of cases) {
       assert.equal(await status(headers), want, name);
     }
-  } finally { child.kill(); }
+  });
 });
 
 // Chunked encoding keeps the two writes as two 'data' chunks in the server,
 // however TCP delivers them, so the split inside the character is certain.
 test('HTTP body: a multi-byte character split across two writes comes back intact', async () => {
-  const { spawn } = require('node:child_process');
   const http = require('node:http');
-  const net = require('node:net');
-  const port = await new Promise((resolve) => {
-    const srv = net.createServer().listen(0, '127.0.0.1', () => { const p = srv.address().port; srv.close(() => resolve(p)); });
-  });
-  const child = spawn(process.execPath, [path.join(__dirname, 'server.js')], {
-    env: { ...process.env, MCP_PORT: String(port), MCP_AUTH_TOKEN: '', BEEPERBOX_PREFLIGHT: '0', BEEPER_TOKEN: 'test-token' },
-    stdio: ['ignore', 'pipe', 'inherit'],
-  });
-  try {
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('split-body test server never logged "listening"')), 5000);
-      child.stdout.on('data', (d) => { if (String(d).includes('listening')) { clearTimeout(timer); resolve(); } });
-      child.on('exit', (c) => reject(new Error(`split-body test server exited early (${c})`)));
-    });
+  await withHttpServer('split-body', { MCP_AUTH_TOKEN: '' }, async (port) => {
     const id = 'split-€-end';
     const body = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/list' }));
     const cut = body.indexOf(Buffer.from('€')) + 1; // one byte into the 3-byte character
@@ -664,7 +657,7 @@ test('HTTP body: a multi-byte character split across two writes comes back intac
       req.end();
     });
     assert.equal(reply.id, id);
-  } finally { child.kill(); }
+  });
 });
 
 // ── webhook (opt-in ping mode) ────────────────────────────────────

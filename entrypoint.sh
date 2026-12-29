@@ -54,19 +54,6 @@ sleep 1
 echo "[ok] novnc -> http://localhost:6080/vnc.html"
 
 echo "[..] starting beeper desktop"
-# do not pass --disable-gpu: recent beeper builds bail in their crash-reporter
-# init when the gpu process is disabled, leaving a black vnc screen.
-#
-# --use-angle=swiftshader pins software GL to the SwiftShader that ships inside
-# the AppImage. We used to leave the backend to chromium's own fallback (mesa
-# via libgl1-mesa-dri), but from beeper 4.3.123 that path stalls the renderer
-# under Xvfb: the window is created and never mapped, so the login screen never
-# paints — while the API still comes up and the healthcheck stays green (#27).
-# scripts/first-paint-check.sh is the gate for this.
-launch_beeper() {
-  /opt/beeper/beepertexts --no-sandbox --disable-dev-shm-usage --use-angle=swiftshader 2>&1 &
-  BEEPER_PID=$!
-}
 
 # beeper api binds to 127.0.0.1:23373 — forward 0.0.0.0:23380 -> 127.0.0.1:23373 so docker can expose it.
 # we used to target [::1]:23373 over ipv6, but some hosts (and containers with ipv6 disabled)
@@ -142,7 +129,17 @@ else
 fi
 
 while [ "$STOPPING" = "0" ]; do
-  launch_beeper
+  # do not pass --disable-gpu: recent beeper builds bail in their crash-reporter
+  # init when the gpu process is disabled, leaving a black vnc screen.
+  #
+  # --use-angle=swiftshader pins software GL to the SwiftShader that ships inside
+  # the AppImage. We used to leave the backend to chromium's own fallback (mesa
+  # via libgl1-mesa-dri), but from beeper 4.3.123 that path stalls the renderer
+  # under Xvfb: the window is created and never mapped, so the login screen never
+  # paints — while the API still comes up and the healthcheck stays green (#27).
+  # scripts/first-paint-check.sh is the gate for this.
+  /opt/beeper/beepertexts --no-sandbox --disable-dev-shm-usage --use-angle=swiftshader 2>&1 &
+  BEEPER_PID=$!
   if [ "$SUPERVISE" = "1" ]; then
     watch_api "$BEEPER_PID" &
     WATCH_PID=$!
