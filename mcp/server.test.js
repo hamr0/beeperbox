@@ -531,6 +531,42 @@ for (const mode of ['inbox', 'chat_id']) {
   }));
 }
 
+// ── replies and reactions: Beeper's linkedMessageID and reactions[] ──
+const linked = () => ({
+  plain: pm('plain', T1),
+  reply: { ...pm('reply', T1), linkedMessageID: 'plain' },
+  reaction: { ...pm('reaction', T1), type: 'REACTION', text: undefined, linkedMessageID: 'plain' },
+});
+const reactionList = [
+  { id: 'u1x', reactionKey: '👍', participantID: 'u1', emoji: true },
+  { id: 'u2x', reactionKey: 'partyparrot', participantID: 'u2', emoji: false, imgURL: 'mxc://h/parrot' },
+];
+for (const tool of ['read_chat', 'poll_messages']) {
+  const output = async () => {
+    const { plain, reply, reaction } = linked();
+    const state = { chats: [{ id: 'c1', title: 'one', accountID: 'matrix', lastActivity: T1 }], msgs: { c1: [pm('old', T0)] } };
+    stubBeeper(state);
+    const seed = tool === 'poll_messages' ? await S.pollMessages({}) : null;
+    state.msgs.c1 = [reaction, reply, { ...plain, reactions: reactionList }, ...state.msgs.c1];
+    const list = seed ? (await S.pollMessages({ cursor: seed.cursor })).messages : await S.callTool('read_chat', { chat_id: 'c1' });
+    return Object.fromEntries(list.map((m) => [m.id, m]));
+  };
+  test(`${tool}: reply_to is Beeper's linkedMessageID on a reply, null without one`, seededAt(T1, async () => {
+    const out = await output();
+    assert.equal(out.reply.reply_to, 'plain');
+    assert.equal(out.plain.reply_to, null);
+  }));
+  test(`${tool}: a REACTION message points reply_to at the message reacted to`, seededAt(T1, async () => {
+    const { reaction } = await output();
+    assert.deepEqual([reaction.type, reaction.text, reaction.reply_to], ['REACTION', '[REACTION]', 'plain']);
+  }));
+  test(`${tool}: reactions are Beeper's array unchanged, [] without one`, seededAt(T1, async () => {
+    const out = await output();
+    assert.deepEqual(out.plain.reactions, reactionList);
+    assert.deepEqual(out.reply.reactions, []);
+  }));
+}
+
 test('pollMessages seed (fetch failure): a failing chat does not fail the seed, and its history is not replayed', seededAt(T1, async () => {
   const mk = (chat, id, ts) => ({ id, chatID: chat, timestamp: ts, text: id, type: 'TEXT' });
   const state = {
@@ -553,26 +589,33 @@ test('pollMessages seed (fetch failure): a failing chat does not fail the seed, 
   assert.deepEqual((await S.pollMessages({ cursor: seed.cursor })).messages.map((m) => m.id), ['b-new']);
 }));
 
-// ── bearer-token guard: accept/reject matrix over real HTTP ────────
-// Pins the accept/reject behaviour of the MCP_AUTH_TOKEN check (exact match on
-// `Bearer <token>`, nothing else) so swapping the comparison for a
-// constant-time one cannot change who gets in. Real child server, no stubs.
-test('bearer guard: only the exact `Bearer <token>` header is accepted (401 for everything else, incl. other lengths and no header)', async () => {
+// Run fn(port) against a real child server listening on a free port.
+async function withHttpServer(label, env, fn) {
   const { spawn } = require('node:child_process');
   const net = require('node:net');
   const port = await new Promise((resolve) => {
     const srv = net.createServer().listen(0, '127.0.0.1', () => { const p = srv.address().port; srv.close(() => resolve(p)); });
   });
   const child = spawn(process.execPath, [path.join(__dirname, 'server.js')], {
-    env: { ...process.env, MCP_PORT: String(port), MCP_AUTH_TOKEN: 'ci-secret', BEEPERBOX_PREFLIGHT: '0', BEEPER_TOKEN: 'test-token' },
+    env: { ...process.env, MCP_PORT: String(port), BEEPERBOX_PREFLIGHT: '0', BEEPER_TOKEN: 'test-token', ...env },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
   try {
     await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('bearer-guard test server never logged "listening"')), 5000);
+      const timer = setTimeout(() => reject(new Error(`${label} test server never logged "listening"`)), 5000);
       child.stdout.on('data', (d) => { if (String(d).includes('listening')) { clearTimeout(timer); resolve(); } });
-      child.on('exit', (c) => reject(new Error(`bearer-guard test server exited early (${c})`)));
+      child.on('exit', (c) => reject(new Error(`${label} test server exited early (${c})`)));
     });
+    await fn(port);
+  } finally { child.kill(); }
+}
+
+// ── bearer-token guard: accept/reject matrix over real HTTP ────────
+// Pins the accept/reject behaviour of the MCP_AUTH_TOKEN check (exact match on
+// `Bearer <token>`, nothing else) so swapping the comparison for a
+// constant-time one cannot change who gets in. Real child server, no stubs.
+test('bearer guard: only the exact `Bearer <token>` header is accepted (401 for everything else, incl. other lengths and no header)', async () => {
+  await withHttpServer('bearer-guard', { MCP_AUTH_TOKEN: 'ci-secret' }, async (port) => {
     const status = async (headers) => (await fetch(`http://127.0.0.1:${port}/`, {
       method: 'POST', headers, body: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
     })).status;
@@ -590,7 +633,31 @@ test('bearer guard: only the exact `Bearer <token>` header is accepted (401 for 
     for (const [name, headers, want] of cases) {
       assert.equal(await status(headers), want, name);
     }
-  } finally { child.kill(); }
+  });
+});
+
+// Chunked encoding keeps the two writes as two 'data' chunks in the server,
+// however TCP delivers them, so the split inside the character is certain.
+test('HTTP body: a multi-byte character split across two writes comes back intact', async () => {
+  const http = require('node:http');
+  await withHttpServer('split-body', { MCP_AUTH_TOKEN: '' }, async (port) => {
+    const id = 'split-€-end';
+    const body = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/list' }));
+    const cut = body.indexOf(Buffer.from('€')) + 1; // one byte into the 3-byte character
+    const reply = await new Promise((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port, method: 'POST' }, (res) => {
+        let text = '';
+        res.setEncoding('utf8');
+        res.on('data', (d) => { text += d; });
+        res.on('end', () => resolve(JSON.parse(text)));
+      });
+      req.on('error', reject);
+      req.write(body.subarray(0, cut));
+      req.write(body.subarray(cut));
+      req.end();
+    });
+    assert.equal(reply.id, id);
+  });
 });
 
 // ── webhook (opt-in ping mode) ────────────────────────────────────
@@ -1682,6 +1749,20 @@ test('bookmark store: list_unread, get_chat, read_chat and poll_messages take an
     assert.equal(has, ['list_unread', 'get_chat', 'read_chat', 'poll_messages'].includes(t.name), t.name);
     if (has) assert.ok(!(t.inputSchema.required || []).includes('agent_name'));
   }
+});
+
+test('mcp: a JSON null request is answered with -32600 and the server keeps serving', () => {
+  const { status, stdout } = require('node:child_process').spawnSync(process.execPath, [path.join(__dirname, 'server.js'), '--stdio'], {
+    input: 'null\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n',
+    env: { ...process.env, BEEPERBOX_PREFLIGHT: '0', BEEPERBOX_WEBHOOK_URL: '' },
+    encoding: 'utf8',
+    timeout: 30000,
+  });
+  assert.equal(status, 0);
+  const [bad, next] = stdout.trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(bad.id, null);
+  assert.equal(bad.error.code, -32600);
+  assert.equal(next.id, 2);
 });
 
 // ── agent bookmarks (PRD §11.1 module 3): read_chat sets, send does not ──
@@ -2783,6 +2864,16 @@ agentTest('poll without agent_name: a merged chat delivers each member message o
   const first = await bare(seed.cursor, { limit: 2 });
   assert.deepEqual(idsOf(await bare(seed.cursor, { limit: 2 })), idsOf(first));
   assert.deepEqual([...idsOf(first), ...(await drainBare(first.cursor, { limit: 2 })).got], want);
+});
+
+agentTest('poll without agent_name: a cursor over both caps is trimmed, so the next poll accepts it', async () => {
+  const b = logBeeper();
+  // 101 pointers with 41 ids each: 99 chats plus a merged one with two members.
+  const ids = [...Array.from({ length: 99 }, (_, i) => `c${i}`), 'A', 'B'];
+  for (const id of ids) for (let i = 0; i < 41; i++) b.add(id, SINCE);
+  b.merges.set('M', ['A', 'B']);
+  const seed = await bare();
+  await assert.doesNotReject(bare(seed.cursor));
 });
 
 agentTest('cleanup: a generated name unused for 30 days goes; a used one and a named agent stay', async () => {

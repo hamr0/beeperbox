@@ -11,7 +11,7 @@ ENV DISPLAY=:99
 ENV MCP_BIND_ADDR=0.0.0.0
 # Disable the startup preflight in the container. Preflight is the LITE-mode boot
 # sanity check (lite mode has no healthcheck); the container has a Docker
-# HEALTHCHECK + a beepertexts supervisor + the entrypoint's own API-wait loop, so
+# HEALTHCHECK + a beepertexts supervisor that probes the API, so
 # it's redundant here. Worse, the entrypoint starts the MCP server BEFORE the API
 # is ready (and before first-run login), so a one-shot preflight would log a
 # misleading "FAIL: unreachable" on every boot. Lite mode (npx, without this ENV)
@@ -118,7 +118,9 @@ RUN chmod +x /entrypoint.sh
 # Probe through the socat forwarder so both the API and the forwarder are
 # exercised — same path external clients use. A socat crash or a Beeper API
 # crash both fail the probe. Start period gives Beeper + Matrix sync time.
+# curl ends itself just before --timeout: docker gives up on a probe but leaves
+# its process running, so hung ones would pile up.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=90s --retries=3 \
-    CMD curl -sf http://127.0.0.1:23380/v1/info > /dev/null || exit 1
+    CMD curl -sf --max-time 9 http://127.0.0.1:23380/v1/info > /dev/null || exit 1
 
 ENTRYPOINT ["/entrypoint.sh"]

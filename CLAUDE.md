@@ -64,6 +64,9 @@ bash scripts/mcp-guard-check.sh beeperbox:dev
 # First-paint gate (one boot, fresh profile): login window renders + API reachable through the forwarder + HEALTHCHECK healthy — needs docker, curl + python3
 bash scripts/first-paint-check.sh beeperbox:dev
 
+# Supervision gate (one boot): a killed MCP and a hung Beeper are recovered, `docker stop` exits 0 — needs docker, curl
+bash scripts/supervision-check.sh beeperbox:dev
+
 # x11vnc auth posture (RFB security types) — needs xvfb + x11vnc
 bash scripts/vnc-auth-check.sh
 
@@ -148,11 +151,16 @@ User-facing contract lives in `docs/GUIDE.md` ("Webhook").
 
 ### Container supervision (`entrypoint.sh`)
 
-Boots Xvfb → x11vnc → websockify (noVNC) → Beeper (Electron, `--no-sandbox`) → socat → MCP. Two
+Boots Xvfb → x11vnc → websockify (noVNC) → socat → MCP → Beeper (Electron, `--no-sandbox`). Two
 things it exists to fix: it clears the stale `/tmp/.X99-lock` that survives `docker restart` and
 wedges Xvfb (previously only `docker rm` recovered), and it supervises `beepertexts` — if Beeper
 dies, MCP and the forwarder stay up and keep *answering* while every tool call fails, so the
-supervisor must catch it. It also traps SIGTERM to let Beeper flush Matrix sync / checkpoint SQLite.
+supervisor must catch it. It relaunches MCP too if it exits. A Beeper that exits, or an MCP that
+exits, is relaunched within about 10 s. An API that stops working after having answered once is
+recycled: about 1 min if it errors or refuses, about 2 min if it hangs. Not covered: an MCP that
+hangs without exiting, and an API that hangs from the start. The healthcheck does not look at MCP.
+`scripts/supervision-check.sh` is the gate. It also traps SIGTERM to let Beeper flush Matrix sync /
+checkpoint SQLite.
 
 Beeper is launched with `--use-angle=swiftshader`: from Beeper 4.3.123 Chromium's default GL
 fallback stalls the renderer under Xvfb (window never maps, login screen never paints) while the API
@@ -161,9 +169,9 @@ flag; `scripts/first-paint-check.sh` is the gate.
 
 ## CI and release
 
-`scripts/mcp-guard-check.sh`, `scripts/first-paint-check.sh` and `scripts/vnc-auth-check.sh` are the
-**single source of truth** for the gates — `mcp-test.yml` runs the first two, `vnc-test.yml` the
-third, and `release.yml` runs all three in its verify job (plus the first-paint gate again on a native arm64
+`scripts/mcp-guard-check.sh`, `scripts/first-paint-check.sh`, `scripts/supervision-check.sh` and
+`scripts/vnc-auth-check.sh` are the **single source of truth** for the gates — `mcp-test.yml` runs the
+first three, `vnc-test.yml` the fourth, and `release.yml` runs all four in its verify job (plus the first-paint gate again on a native arm64
 runner, `verify-arm64`). The pure `:latest` → `:previous` roll decision (`scripts/roll-decision.sh`) is gated by `scripts/roll-decision-check.sh` in both `mcp-test.yml` and release `verify`. The two VNC probes share the RFB handshake in `scripts/rfb.py`. What blocks a PR and what blocks a release are identical by design.
 
 - **GHCR** — push a `v*` tag → `release.yml` (prepare → verify → publish), multi-arch amd64+arm64,

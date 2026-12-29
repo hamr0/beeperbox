@@ -7,7 +7,8 @@ name: release
 # Flow for the release path (tag push / weekly cron / manual dispatch):
 #   prepare  -> resolve which ref to build + pick its Beeper: the newest one that passed the
 #               gates (next-beeper-* tags) if it is >= the ref's pin (beeper-version.txt), else the pin
-#   verify   -> build amd64, run the MCP + VNC guard checks and the first-paint check (the gate)
+#   verify   -> build amd64, run the MCP + VNC guard checks, the first-paint check and the
+#               supervision check (the gate)
 #   verify-arm64 -> build arm64 natively (ubuntu-24.04-arm), run the first-paint check only
 #               (the renderer/GL path is per-arch; the other gates stay amd64-only)
 #   publish  -> roll current :latest to :previous only if the code or Beeper changed, then
@@ -160,6 +161,9 @@ jobs:
 
       - name: First-paint gate
         run: bash .ci-tools/scripts/first-paint-check.sh beeperbox:candidate
+
+      - name: Supervision gate
+        run: bash .ci-tools/scripts/supervision-check.sh beeperbox:candidate
 
       - name: Install Xvfb + x11vnc
         run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb x11vnc

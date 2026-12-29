@@ -1,7 +1,7 @@
 # beeperbox — Integration Guide
 
 > For AI assistants and developers wiring beeperbox into an agent project.
-> v0.13.0 | Docker (linux/amd64 + linux/arm64), or `npx beeperbox` lite mode | vanilla Node >= 18 | 0 runtime deps | Apache-2.0
+> v0.14.0 | Docker (linux/amd64 + linux/arm64), or `npx beeperbox` lite mode | vanilla Node >= 18 | 0 runtime deps | Apache-2.0
 >
 > Full human setup walkthrough (noVNC login, token creation, `.env` file, troubleshooting): [docs/GUIDE.md](docs/GUIDE.md)
 
@@ -203,6 +203,8 @@ while (true) {
 
 **Includes your own messages on purpose.** `sender.is_self` may be `true` — the owner messaging themselves in Note to self is a real inbound signal (often the command channel for an assistant). **To stop an agent from answering its own sends, branch on `source`, not `is_self`** (see the Message schema below): `source: "api"` means *this* beeperbox sent it via `send_message`/`note_to_self` — skip it; `source: "external"` is everything else, the human owner's own messages included.
 
+**Reactions arrive as messages too** (`type: "REACTION"`, `reply_to` = the message reacted to, the emoji in that message's `reactions`). One your agent added with `react_to_message` comes back as `source: "external"`, so check `type` before answering or reacting, or the agent can react to its own reaction. Not every reaction brings a message (see `reactions` under the Message schema).
+
 **Bounds (same as the rest of the API):** the inbox scan only sees Beeper's live-synced ~20 most-active chats (pin or `search_messages` for the long tail). `has_more: true` means there are *immediately fetchable* messages beyond this page — keep polling (the cursor advances) until it's `false`, then sleep.
 
 ### `send_message`
@@ -307,6 +309,7 @@ Two normalized shapes. Learn them once and every tool returns the same thing.
   "attachments": [],
   "timestamp": "2026-04-13T09:30:00Z",
   "reply_to": null,
+  "reactions": [],
   "source": "external",
   "client_tag": null
 }
@@ -321,7 +324,8 @@ Two normalized shapes. Learn them once and every tool returns the same thing.
 | `text` | Message body. For non-text messages (media, voice, etc.) this is `"[MEDIA]"` or `"[<type>]"`. |
 | `type` | `"TEXT"`, `"MEDIA"`, etc. |
 | `attachments` | Array of the message's files, `[]` when none. Each: `{type, file_name, mime_type, src_url, size, is_voice_note}`. `src_url` (an `mxc://` / `localmxc://` URL, or a `file://` URL inside Beeper's media cache once the file is downloaded locally) is the download reference — pass it to `download_asset` to pull the bytes. For a `MEDIA` message this is the only way to reach the file (`text` is just `"[MEDIA]"`). |
-| `reply_to` | Parent message ID if this is a reply, else `null`. |
+| `reply_to` | Beeper's `linkedMessageID`: the message replied to, or on a `type: "REACTION"` message the message reacted to; else `null`. |
+| `reactions` | Beeper's array of reactions on this message, unchanged, `[]` when none. Each: `{id, reactionKey, participantID, emoji, imgURL?}`; `emoji` is `true` when `reactionKey` is an emoji, `participantID` is the same ID as `sender.id`. A `REACTION` message carries no emoji itself. Limit: Beeper does not create a `REACTION` message for every reaction (observed on WhatsApp: none for other people's reactions to other people's messages in groups), so `poll_messages` does not report those; they show only here, on the target message (read it with `read_chat`). Observed on WhatsApp: Beeper keeps one `REACTION` message per person per message, so `poll_messages` reports only the first; a changed, removed or re-added reaction shows only here. After a removal that `REACTION` message has `reply_to: null`. Reactions added with `react_to_message` come back as `source: "external"`. |
 | `source` | **`"api"`** if *this* beeperbox sent the message via `send_message` / `note_to_self`; **`"external"`** otherwise. This — not `is_self` — is the echo-guard: on one account both the owner's own typed messages and the agent's API replies are `is_self: true`, so only `source` can tell "I sent this programmatically" from "the human owner sent this". Skip `source === "api"` in a poll loop; process `"external"` (the owner's own Note-to-self commands included). |
 | `client_tag` | The `client_tag` passed to `send_message` / `note_to_self` for this message, echoed back, else `null`. An idempotency key the agent can correlate to a specific send. |
 
@@ -374,7 +378,7 @@ beeperbox MCP extends the JSON-RPC 2.0 error codes with Beeper-specific codes in
 | Code | Meaning |
 |---|---|
 | `-32700` | JSON parse error (malformed request body) |
-| `-32600` | Invalid request (missing/wrong `jsonrpc` version) |
+| `-32600` | Invalid request: not a JSON object (a batch array is not supported and gets no reply), `jsonrpc` not `"2.0"`, body too large, or refused by the HTTP guard |
 | `-32601` | Method not found / tool not found |
 | `-32602` | Invalid params (missing required arg, or wrong type) |
 | `-32603` | Internal error (unhandled exception) |
@@ -579,7 +583,7 @@ beeperbox is pre-1.0. Real-world usage notes:
 - **No rate limiting.** Your code is responsible for pacing. Beeper's underlying bridges have their own rate limits (WhatsApp is the strictest — expect 429s under heavy sending).
 - **No message delivery guarantees.** `send_message` returns a `pendingMessageID` immediately — actual delivery depends on the bridge. Poll `read_chat` or wait a few seconds before reacting to assume success.
 - **Persistent login.** The container's `/root/.config` volume holds the Beeper Desktop session. Back it up if you care about not re-logging in.
-- **Restart behavior.** The compose file sets `restart: unless-stopped` + a healthcheck that probes through the socat forwarder. Process death triggers restart immediately; API hangs are caught by the healthcheck within ~100s.
+- **Restart behavior.** The entrypoint relaunches the MCP server or Beeper if either exits (within about 10s). It recycles Beeper if its API, having answered once, then fails six checks in a row: about 1 min when it errors or refuses, about 2 min when it hangs. Not covered: an MCP server that hangs without exiting, and an API that hangs from the start and has never answered. For those run `docker restart beeperbox`. The healthcheck does not look at MCP. The compose file's `restart: unless-stopped` acts when the container exits, not when the healthcheck (which probes the API through the socat forwarder) marks it `unhealthy`.
 - **Security.** Published ports are bound to `127.0.0.1` only by default. For remote access use SSH tunneling, Tailscale/Wireguard, or a TLS reverse proxy with auth. The MCP HTTP transport additionally validates `Host`/`Origin` (DNS-rebinding defense, always on) and can require a bearer token via `MCP_AUTH_TOKEN` — set it before exposing `:23375` beyond loopback. noVNC (`:6080`) can require a password via `VNC_PASSWORD` (unset = password-less, in which case it must stay loopback-only). The container runs with `no-new-privileges` to block setuid escalation. See [docs/GUIDE.md](docs/GUIDE.md) for patterns.
 
 ## Version compatibility
@@ -598,9 +602,9 @@ beeperbox is pre-1.0. Real-world usage notes:
 | `0.2.0` | `4.2.715` | `2025-03-26` | `linux/amd64` |
 | `0.1.0` | `4.2.715` | — | `linux/amd64` |
 
-Published tags: `:latest` (newest release, rebuilt weekly and **test-gated** — a build that fails the MCP/VNC guard checks or the first-paint check (amd64 and arm64) is not published), `:previous` (the prior `:latest`, rolled only when the code or the Beeper version changed, kept as a known-good fallback — `BEEPERBOX_IMAGE_TAG=previous` to roll back beeperbox, not Beeper's data: once a newer Beeper has opened the volume it upgrades the database and an older Beeper can't open it, so back up the config volume before pulling a new `:latest`), `:next` (master with the newest stable Beeper, published only after the same gates pass; `:next-beeper-<ver>` names a specific build, and the newest such tag is what `:latest` is promoted to), `:X.Y.Z` (a release; note it is re-pushed by the weekly cron while it's the newest, so it is *not* immutable). For a bit-exact, frozen image, pin the **digest** (`ghcr.io/hamr0/beeperbox@sha256:…`).
+Published tags: `:latest` (newest release, rebuilt weekly and **test-gated** — a build that fails the MCP/VNC guard checks, the first-paint check (amd64 and arm64) or the supervision check (amd64) is not published), `:previous` (the prior `:latest`, rolled only when the code or the Beeper version changed, kept as a known-good fallback — `BEEPERBOX_IMAGE_TAG=previous` to roll back beeperbox, not Beeper's data: once a newer Beeper has opened the volume it upgrades the database and an older Beeper can't open it, so back up the config volume before pulling a new `:latest`), `:next` (master with the newest stable Beeper, published only after the same gates pass; `:next-beeper-<ver>` names a specific build, and the newest such tag is what `:latest` is promoted to), `:X.Y.Z` (a release; note it is re-pushed by the weekly cron while it's the newest, so it is *not* immutable). For a bit-exact, frozen image, pin the **digest** (`ghcr.io/hamr0/beeperbox@sha256:…`).
 
-Beeper Desktop is frozen at build time in the image. Released images use the newest Beeper that passed the gates (promoted automatically from the `next-beeper-*` tags), with `beeper-version.txt` as the floor/fallback; `:next` tracks the newest stable. A manual `docker compose build --no-cache` without `--build-arg BEEPER_VERSION` still pulls whatever Beeper Desktop is current at that moment. API schema changes in newer Beeper versions may break normalizers — open an issue if you hit one. For a reproducible, hash-verified build, pass `--build-arg BEEPER_VERSION=<ver> --build-arg BEEPER_SHA256=<sha256>`; without them a manual build pulls the latest stable Beeper (the Dockerfile default; released images pass the pin explicitly).
+Beeper Desktop is frozen at build time in the image. Released images use the newest Beeper that passed the gates (promoted automatically from the `next-beeper-*` tags), never older than the one in `:previous` (`beeper-version.txt` is the last resort); `:next` tracks the newest stable. A manual `docker compose build --no-cache` without `--build-arg BEEPER_VERSION` still pulls whatever Beeper Desktop is current at that moment. API schema changes in newer Beeper versions may break normalizers — open an issue if you hit one. For a reproducible, hash-verified build, pass `--build-arg BEEPER_VERSION=<ver> --build-arg BEEPER_SHA256=<sha256>`; without them a manual build pulls the latest stable Beeper (the Dockerfile default; released images pass their Beeper version explicitly).
 
 Starting with v0.3.0, `docker pull ghcr.io/hamr0/beeperbox:latest` gives you the variant that matches your CPU architecture automatically. Supported hosts: any amd64 Linux (x86/x64) or arm64 Linux (Raspberry Pi 4/5 64-bit, Oracle Cloud Ampere A1, Hetzner CAX-series, AWS Graviton, Apple Silicon under Docker Desktop). No `linux/arm/v7` — Beeper doesn't publish a 32-bit ARM AppImage, so 32-bit Pi OS installs need to upgrade to 64-bit.
 

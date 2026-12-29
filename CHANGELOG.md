@@ -12,6 +12,38 @@ beeperbox follows [Semantic Versioning 2.0.0](https://semver.org/) with one conc
 
 Published tags on GHCR: `:X.Y.Z` (exact, immutable), `:X.Y` (rolling within a minor), `:X` (rolling within a major — always `:0` today), `:latest` (newest release tag, rebuilt weekly on the newest Beeper that passed the gates, never below the `beeper-version.txt` floor), `:previous` (the prior `:latest`, moved only when the code or Beeper changes), `:next` (master with the newest stable Beeper Desktop that passed the gates, updated weekly; a passing `:next` promotes its Beeper to `:latest` automatically), `:next-beeper-X.Y.Z` (a specific Beeper build of `:next`), `:edge` (every push to `master`, may break).
 
+## [0.14.0] — 2026-12-29 `[MINOR]`
+
+Messages now show reactions and what they reply to (#58, #59). The container also recovers from a dead MCP server and a hung Beeper, and several crash and shutdown bugs are fixed. Still 12 tools.
+
+### Added
+
+- **`reactions` on every message.** It is Beeper's own array, unchanged: `{id, reactionKey, participantID, emoji, imgURL?}`, and `[]` when there are none. It sits on the message that was reacted to.
+- **`BEEPERBOX_SUPERVISE`, `BEEPERBOX_SUPERVISE_INTERVAL` and `BEEPERBOX_SUPERVISE_API_GRACE` are passed through `docker-compose.yml`.** The guide documented them, but compose never gave them to the container. If you already set one in `.env`, it takes effect now. Any `BEEPERBOX_SUPERVISE` value other than `1` turns supervision off, `true` included. Empty means on.
+- **New gate, `scripts/supervision-check.sh`,** run on amd64 for PRs, releases and `:next`: it kills the MCP server, freezes Beeper, then stops the container.
+
+### Changed
+
+- **The `poll_messages` description explains `REACTION` messages.** `reply_to` is the message reacted to and the emoji is in that message's `reactions`. A reaction you add with `react_to_message` comes back as `source: "external"`, so check `type` before answering or reacting. The webhook can fire on it too.
+- **Supervision starts as soon as Beeper is launched,** not after the startup wait for its API. The startup log no longer warns that the API is not responding. It prints a first-time login hint instead.
+
+### Fixed
+
+- **`reply_to` was always `null` (#59).** It is now Beeper's `linkedMessageID`: the message replied to, or on a `type: "REACTION"` message the message reacted to.
+- **A request body of JSON `null` crashed the MCP server,** over HTTP and stdio. A `null`, string, number or boolean request is now answered with `-32600`.
+- **A multi-byte character split across two chunks of an HTTP request was corrupted,** so non-English text could be sent garbled.
+- **An MCP server that exits is now relaunched** (about 10 s). Before, the container kept running without it.
+- **A Beeper whose API hangs is now recycled** (about 2 min). Before, the check waited on it with no time limit.
+- **`docker stop` could end in a forced kill in the middle of a save.** The stop signal reached Beeper late, or not at all during startup, and a stop during a recycle started a new Beeper.
+- **Hung health checks no longer pile up `curl` processes.**
+
+### Known issues
+
+- Not every reaction brings a message when polling. Observed on WhatsApp: other people's reactions to other people's messages in groups bring none, and only a person's first reaction on a message does. A changed, removed or re-added reaction shows only in `reactions`. After a removal the `REACTION` message has `reply_to: null`.
+- Not recovered automatically: an MCP server that hangs without exiting, and a Beeper API that has not answered once since the container started. Run `docker restart beeperbox`.
+- Stopping while Beeper itself is frozen still ends in a forced kill after Docker's time limit.
+- The stop timing was tested on a fresh profile and with stand-in programs, not on a logged-in account.
+
 ## [0.13.0] — 2026-12-26 `[MINOR]`
 
 Follow-up to #48: unread messages in merged chats are tracked per member chat, and merged chats are visible in the `Chat` schema. `poll_messages` and the webhook no longer compare timestamps to find new messages; every caller now uses Beeper's cursors. **Contains breaking changes: polling costs more, the webhook default interval is 20 s, `gaps` and `possible_gap` are gone, and going back to 0.12.0 is not clean, see below.** Still 12 tools.

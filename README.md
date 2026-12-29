@@ -28,7 +28,7 @@ Both modes run the [same single file](mcp/server.js), so they have the same 12 t
 | Needs | Docker + compose, ~1 GB disk, ~600 MB RAM | Node 18+ |
 | Best for | always-on, VPS, headless | a laptop already running Beeper |
 | First login | once, in noVNC at `:6080` | already done in your Beeper |
-| Restart on crash | Docker restart policy | yours (`systemd` / `pm2`) |
+| Restart on crash | Beeper and the MCP server are relaunched by the entrypoint; Docker restart policy if the container exits | yours (`systemd` / `pm2`) |
 
 Both need a Beeper access token: **Settings → Developers** → enable the API → create a token.
 
