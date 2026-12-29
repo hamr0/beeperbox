@@ -7,7 +7,8 @@
 # tools/list answers again on the published port from a new process; (2) the
 # process that owns the API port is frozen (SIGSTOP: connections are accepted,
 # nothing answers), and the entrypoint recycles Beeper until the API answers.
-# Exits non-zero otherwise. Both checks run even if the first one fails.
+# Then (3) `docker stop`, with Docker's default limit, ends it with exit 0.
+# Exits non-zero otherwise. All checks run even if an earlier one fails.
 #
 # Timing: interval 20s x grace 3, not the defaults (10 x 6). After a recycle
 # Beeper has interval x grace to answer before it is recycled again, so that
@@ -93,6 +94,18 @@ if api_answers && [ "$(logged 'recycling beepertexts')" -gt "$recycles" ]; then
   echo "PASS: hung Beeper recycled and the API answers again ($((SECONDS - start))s)"
 else
   echo "FAIL: hung Beeper not recovered after $((SECONDS - start))s"
+  failed=1
+fi
+
+# 3: docker stop. An entrypoint that acts on SIGTERM too late is killed (137).
+# Right after a recycle is when a supervisor is most likely to be mid-pause.
+start=$SECONDS
+docker stop "$NAME" >/dev/null || abort "docker stop failed"
+code=$(docker inspect -f '{{.State.ExitCode}}' "$NAME")
+if [ "$code" = 0 ]; then
+  echo "PASS: docker stop exited 0 ($((SECONDS - start))s)"
+else
+  echo "FAIL: docker stop exit code $code after $((SECONDS - start))s, want 0"
   failed=1
 fi
 

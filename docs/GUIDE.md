@@ -227,7 +227,7 @@ docker compose logs -f
 
 First build takes ~2 minutes (downloading Debian, installing X server packages, downloading the Beeper AppImage). Subsequent builds are cached.
 
-When you see lines like `[ok] beeper api -> http://localhost:23373` in the logs, the container is ready for step-one of the human side. You can `Ctrl-C` out of `logs -f` at any time — the container keeps running.
+When you see `=== ready ===` in the logs, the container is ready for step-one of the human side. `[ok] beeper api -> http://localhost:23373` follows once the API answers (it is not printed with `BEEPERBOX_SUPERVISE=0`). You can `Ctrl-C` out of `logs -f` at any time — the container keeps running.
 
 ## First-run setup
 
@@ -1074,7 +1074,7 @@ docker exec beeperbox curl -sf http://127.0.0.1:23373/v1/info > /dev/null && ech
 - If that prints `API OK`: socat is the problem. Restart the container.
 - If it prints `API DOWN`: Beeper API isn't running. You probably haven't enabled it yet — go back to [first-run setup](#first-run-setup) step 3, or you forgot to turn on **Start API on launch**.
 
-The entrypoint **supervises** the MCP server and beepertexts. If either exits, it is relaunched within about 10s. Once you have logged in and the API has answered once, a Beeper whose API stops working is recycled too: after about 1 min when it errors or refuses, after about 2 min when it hangs. So the half-dead "MCP answers but every tool call fails" state heals itself. Not covered: an MCP server that hangs without exiting, and an API that hangs from the start and has never answered. Run `docker restart beeperbox` for those. The healthcheck does not look at MCP. Tune or disable supervision with `BEEPERBOX_SUPERVISE` / `BEEPERBOX_SUPERVISE_INTERVAL` / `BEEPERBOX_SUPERVISE_API_GRACE`. The supervisor never recycles before that first login (the API is down by design until you enable it).
+The entrypoint **supervises** the MCP server and beepertexts. If either exits, it is relaunched within about 10s. Once the API has answered, a Beeper whose API stops working is recycled too: after about 1 min when it errors or refuses, after about 2 min when it hangs. So the half-dead "MCP answers but every tool call fails" state heals itself. Not covered: an MCP server that hangs without exiting, and an API that hangs from the start and has never answered. Run `docker restart beeperbox` for those. The healthcheck does not look at MCP. Tune or disable supervision with `BEEPERBOX_SUPERVISE` / `BEEPERBOX_SUPERVISE_INTERVAL` / `BEEPERBOX_SUPERVISE_API_GRACE`. The supervisor never recycles before the API has answered once since the container started.
 
 ### `401 Unauthorized` on every call except `/v1/info`
 

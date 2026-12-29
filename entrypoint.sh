@@ -3,6 +3,19 @@ set -e
 
 echo "=== beeperbox ==="
 
+# Forward SIGTERM/SIGINT to Beeper so docker stop triggers a clean shutdown
+# (matrix sync flush, sqlite checkpoint). Set first, so a stop during startup is
+# not lost. The watcher goes first: its recycle would SIGKILL a Beeper that is
+# still flushing.
+BEEPER_PID=""
+WATCH_PID=""
+stop_beeper() {
+  kill "$WATCH_PID" 2>/dev/null || true
+  kill -TERM "$BEEPER_PID" 2>/dev/null || true
+}
+STOPPING=0
+trap 'STOPPING=1; stop_beeper' TERM INT
+
 eval $(dbus-launch --sh-syntax)
 
 # `docker restart` re-runs this entrypoint but preserves the container's
@@ -54,8 +67,6 @@ launch_beeper() {
   /opt/beeper/beepertexts --no-sandbox --disable-dev-shm-usage --use-angle=swiftshader 2>&1 &
   BEEPER_PID=$!
 }
-launch_beeper
-sleep 5
 
 # beeper api binds to 127.0.0.1:23373 — forward 0.0.0.0:23380 -> 127.0.0.1:23373 so docker can expose it.
 # we used to target [::1]:23373 over ipv6, but some hosts (and containers with ipv6 disabled)
@@ -63,132 +74,88 @@ sleep 5
 socat TCP4-LISTEN:23380,fork,reuseaddr TCP4:127.0.0.1:23373 &
 echo "[ok] socat forwarder 0.0.0.0:23380 -> 127.0.0.1:23373"
 
-# beeperbox-mcp http transport — wraps the beeper api with a normalized,
-# opinionated tool surface for ai agent runtimes (claude code, cursor,
-# bareagent, etc.). reads BEEPER_TOKEN from env to authenticate against
-# the local beeper api.
-launch_mcp() {
-  node /opt/mcp/server.js &
-  MCP_PID=$!
-}
-launch_mcp
-echo "[ok] beeperbox-mcp on 0.0.0.0:23375"
-
-# Time-limited: an API that accepts connections and never answers would
-# otherwise hold this script here and supervision would never start.
-for i in $(seq 1 60); do
-  if curl -sf --max-time 2 http://localhost:23373/v1/spec > /dev/null 2>&1; then
-    echo "[ok] beeper api -> http://localhost:23373"
-    break
-  fi
-  sleep 2
-done
-
-if ! curl -sf --max-time 2 http://localhost:23373/v1/spec > /dev/null 2>&1; then
-  echo "[!!] api not responding — log in via novnc and toggle Settings > Developers > API"
-fi
-
-echo ""
-echo "=== ready ==="
-echo "  novnc: http://localhost:6080/vnc.html (one-time login)"
-echo "  api:   http://localhost:23373"
-
-# Forward SIGTERM/SIGINT to Beeper so docker stop triggers a clean shutdown
-# (matrix sync flush, sqlite checkpoint) instead of the 10s SIGKILL fallback.
-# Bash's `wait` does NOT auto-propagate signals to children, so without this
-# trap the container exits but Beeper is killed mid-write.
-SHUTTING_DOWN=0
-trap 'SHUTTING_DOWN=1; kill -TERM "$BEEPER_PID" 2>/dev/null' TERM INT
-
-# ─── supervise beeper desktop ─────────────────────────────────────
-# beepertexts is the one process whose death silently breaks everything: the
-# MCP layer (:23375) and forwarder stay up and keep ANSWERING, but every tool
-# call fails because the API (:23373) is gone — a "half-dead" container that
-# looks healthy to a human while serving nothing, and never self-heals. Worse,
-# the Electron launcher can linger after its API/renderer process crashes, so
-# watching the top-level PID alone misses it. We supervise on BOTH signals:
-# relaunch if the process dies, AND recycle it if the API stays down after we
-# have seen it up. The MCP server is relaunched too if it exits.
-#
-# The API_WAS_UP gate is load-bearing. On first run the user has not enabled
-# "Start API on launch" yet, so :23373 is down BY DESIGN until they log in via
-# noVNC. Recycling beepertexts every interval in that state would make login
-# impossible. So we only ever recycle-for-API-down once the API has come up at
-# least once this run; a never-logged-in container just runs Beeper steadily
-# and waits for the human — exactly the prior behavior.
+# ─── supervision ──────────────────────────────────────────────────
+# Beeper dying or hanging leaves MCP and the forwarder ANSWERING while every
+# tool call fails, so each process gets its own small job: one restarts MCP,
+# the main script waits for Beeper, one watcher per Beeper probes its API.
+# NOTE: `set -e` is active, also in the background jobs and the trap. Guard
+# every command that can fail.
 SUPERVISE=${BEEPERBOX_SUPERVISE:-1}
-SUPERVISE_INTERVAL=${BEEPERBOX_SUPERVISE_INTERVAL:-10}    # seconds between checks
+SUPERVISE_INTERVAL=${BEEPERBOX_SUPERVISE_INTERVAL:-10}    # seconds between checks, and before a relaunch
 SUPERVISE_API_GRACE=${BEEPERBOX_SUPERVISE_API_GRACE:-6}   # failed checks in a row (after up) before recycle: ~1 min refusing, ~2 min hanging
 # Sanitize to positive integers. A non-numeric value makes `sleep`/`-ge` fail
-# instantly and would spin the loop at 100% CPU (and hammer the API probe); 0
+# instantly and would spin a loop at 100% CPU (and hammer the API probe); 0
 # is a no-wait spin too. Fall back to the documented default on anything else.
 case $SUPERVISE_INTERVAL in ''|*[!0-9]*) SUPERVISE_INTERVAL=10 ;; esac
 case $SUPERVISE_API_GRACE in ''|*[!0-9]*) SUPERVISE_API_GRACE=6 ;; esac
 [ "$SUPERVISE_INTERVAL" -ge 1 ] 2>/dev/null || SUPERVISE_INTERVAL=10
 [ "$SUPERVISE_API_GRACE" -ge 1 ] 2>/dev/null || SUPERVISE_API_GRACE=6
 
-# Block until Beeper has fully exited, re-waiting because a trap interrupts
-# `wait` before the child finishes flushing.
-wait_beeper() {
-  while kill -0 "$BEEPER_PID" 2>/dev/null; do
-    wait "$BEEPER_PID" 2>/dev/null || true
+# beeperbox-mcp http transport — wraps the beeper api with a normalized,
+# opinionated tool surface for ai agent runtimes (claude code, cursor,
+# bareagent, etc.). reads BEEPER_TOKEN from env to authenticate against
+# the local beeper api.
+while true; do
+  node /opt/mcp/server.js || true
+  [ "$SUPERVISE" = "1" ] || break
+  echo "[!!] beeperbox-mcp exited — relaunching"
+  sleep "$SUPERVISE_INTERVAL" || true
+done &
+echo "[ok] beeperbox-mcp on 0.0.0.0:23375"
+
+echo ""
+echo "=== ready ==="
+echo "  novnc: http://localhost:6080/vnc.html (one-time login)"
+echo "  api:   http://localhost:23373"
+echo "  first time? log in via novnc, then turn on Settings > Developers > API (and Start API on launch)"
+
+# Recycle the Beeper with PID $1 if its API stays down. Never before the API has
+# answered once since the container started: the user may have it turned off, and
+# recycling then would only interrupt the login. A file holds that for the next
+# Beeper's watcher. The main loop kills this watcher as soon as its Beeper exits.
+API_WAS_UP=/tmp/.beeper-api-was-up
+rm -f "$API_WAS_UP"
+watch_api() {
+  local down=0
+  while true; do
+    sleep "$SUPERVISE_INTERVAL" || true
+    if curl -sf --max-time 10 http://127.0.0.1:23373/v1/spec > /dev/null 2>&1; then
+      [ -e "$API_WAS_UP" ] || echo "[ok] beeper api -> http://localhost:23373 — half-dead guard armed"
+      : > "$API_WAS_UP"
+      down=0
+    elif [ -e "$API_WAS_UP" ]; then
+      down=$((down + 1))
+      [ "$down" -ge "$SUPERVISE_API_GRACE" ] || continue
+      echo "[!!] beeper api down ${down} checks but process alive — recycling beepertexts (half-dead guard)"
+      kill -TERM "$1" 2>/dev/null || true
+      sleep 3 || true
+      kill -KILL "$1" 2>/dev/null || true
+      return 0
+    fi
   done
 }
 
-if [ "$SUPERVISE" != "1" ]; then
+if [ "$SUPERVISE" = "1" ]; then
+  echo "[ok] supervising beepertexts (interval ${SUPERVISE_INTERVAL}s, api-down grace ${SUPERVISE_API_GRACE})"
+else
   echo "[ok] supervision disabled (BEEPERBOX_SUPERVISE=$SUPERVISE) — waiting on beepertexts"
-  wait_beeper
-  exit 0
 fi
 
-echo "[ok] supervising beepertexts (interval ${SUPERVISE_INTERVAL}s, api-down grace ${SUPERVISE_API_GRACE})"
-# NOTE: `set -e` is active. Every failure-prone command in this loop is guarded
-# (`curl`/`kill -0` inside `if`, `kill`/`sleep` with `|| true`) so a non-zero
-# exit can't terminate supervision. Keep that discipline on any new command.
-API_WAS_UP=0
-API_DOWN_STREAK=0
-while true; do
-  # Clean shutdown requested (docker stop): let Beeper flush, then exit.
-  if [ "$SHUTTING_DOWN" = "1" ]; then
-    wait_beeper
-    break
+while [ "$STOPPING" = "0" ]; do
+  launch_beeper
+  if [ "$SUPERVISE" = "1" ]; then
+    watch_api "$BEEPER_PID" &
+    WATCH_PID=$!
   fi
-
-  # MCP server gone → relaunch it.
-  if ! kill -0 "$MCP_PID" 2>/dev/null; then
-    echo "[!!] beeperbox-mcp exited — relaunching"
-    launch_mcp
-  fi
-
-  # Process gone entirely → relaunch on the existing display (Xvfb still up).
-  if ! kill -0 "$BEEPER_PID" 2>/dev/null; then
-    # If a SIGTERM landed in this window, don't spawn a fresh Beeper just to
-    # immediately stop it — the process is already gone, so exit cleanly.
-    [ "$SHUTTING_DOWN" = "1" ] && break
-    echo "[!!] beepertexts exited — relaunching"
-    launch_beeper
-    API_DOWN_STREAK=0
-    sleep "$SUPERVISE_INTERVAL" || true
-    continue
-  fi
-
-  # Process alive: watch the API to catch the half-dead case. The time limit
-  # makes an API that hangs count as a failed check.
-  if curl -sf --max-time 10 http://127.0.0.1:23373/v1/spec > /dev/null 2>&1; then
-    [ "$API_WAS_UP" = "0" ] && echo "[ok] beeper api up — half-dead guard armed"
-    API_WAS_UP=1
-    API_DOWN_STREAK=0
-  elif [ "$API_WAS_UP" = "1" ]; then
-    API_DOWN_STREAK=$((API_DOWN_STREAK + 1))
-    if [ "$API_DOWN_STREAK" -ge "$SUPERVISE_API_GRACE" ]; then
-      echo "[!!] beeper api down ${API_DOWN_STREAK} checks but process alive — recycling beepertexts (half-dead guard)"
-      kill -TERM "$BEEPER_PID" 2>/dev/null || true
-      for _ in 1 2 3; do kill -0 "$BEEPER_PID" 2>/dev/null || break; sleep 1 || true; done
-      kill -KILL "$BEEPER_PID" 2>/dev/null || true
-      launch_beeper
-      API_DOWN_STREAK=0
-    fi
-  fi
-
-  sleep "$SUPERVISE_INTERVAL" || true
+  # A signal that landed during the launch found no PID to forward to.
+  [ "$STOPPING" = "0" ] || stop_beeper
+  # Re-wait: a trap interrupts `wait` while Beeper is still flushing.
+  while kill -0 "$BEEPER_PID" 2>/dev/null; do
+    wait "$BEEPER_PID" 2>/dev/null || true
+  done
+  kill "$WATCH_PID" 2>/dev/null || true
+  [ "$SUPERVISE" = "1" ] && [ "$STOPPING" = "0" ] || break
+  echo "[!!] beepertexts exited — relaunching"
+  sleep "$SUPERVISE_INTERVAL" &
+  wait $! || true   # unlike a plain sleep, `wait` lets the trap run at once
 done

@@ -64,7 +64,7 @@ bash scripts/mcp-guard-check.sh beeperbox:dev
 # First-paint gate (one boot, fresh profile): login window renders + API reachable through the forwarder + HEALTHCHECK healthy — needs docker, curl + python3
 bash scripts/first-paint-check.sh beeperbox:dev
 
-# Supervision gate (one boot): a killed MCP and a hung Beeper are recovered — needs docker, curl
+# Supervision gate (one boot): a killed MCP and a hung Beeper are recovered, `docker stop` exits 0 — needs docker, curl
 bash scripts/supervision-check.sh beeperbox:dev
 
 # x11vnc auth posture (RFB security types) — needs xvfb + x11vnc
@@ -151,7 +151,7 @@ User-facing contract lives in `docs/GUIDE.md` ("Webhook").
 
 ### Container supervision (`entrypoint.sh`)
 
-Boots Xvfb → x11vnc → websockify (noVNC) → Beeper (Electron, `--no-sandbox`) → socat → MCP. Two
+Boots Xvfb → x11vnc → websockify (noVNC) → socat → MCP → Beeper (Electron, `--no-sandbox`). Two
 things it exists to fix: it clears the stale `/tmp/.X99-lock` that survives `docker restart` and
 wedges Xvfb (previously only `docker rm` recovered), and it supervises `beepertexts` — if Beeper
 dies, MCP and the forwarder stay up and keep *answering* while every tool call fails, so the
