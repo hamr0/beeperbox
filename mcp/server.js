@@ -1767,6 +1767,8 @@ function startHttpTransport() {
 
     let body = '';
     let aborted = false;
+    // Decode as one stream: a character split across two chunks stays whole.
+    req.setEncoding('utf8');
     req.on('data', (chunk) => {
       if (aborted) return;
       body += chunk;

@@ -629,6 +629,44 @@ test('bearer guard: only the exact `Bearer <token>` header is accepted (401 for 
   } finally { child.kill(); }
 });
 
+// Chunked encoding keeps the two writes as two 'data' chunks in the server,
+// however TCP delivers them, so the split inside the character is certain.
+test('HTTP body: a multi-byte character split across two writes comes back intact', async () => {
+  const { spawn } = require('node:child_process');
+  const http = require('node:http');
+  const net = require('node:net');
+  const port = await new Promise((resolve) => {
+    const srv = net.createServer().listen(0, '127.0.0.1', () => { const p = srv.address().port; srv.close(() => resolve(p)); });
+  });
+  const child = spawn(process.execPath, [path.join(__dirname, 'server.js')], {
+    env: { ...process.env, MCP_PORT: String(port), MCP_AUTH_TOKEN: '', BEEPERBOX_PREFLIGHT: '0', BEEPER_TOKEN: 'test-token' },
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('split-body test server never logged "listening"')), 5000);
+      child.stdout.on('data', (d) => { if (String(d).includes('listening')) { clearTimeout(timer); resolve(); } });
+      child.on('exit', (c) => reject(new Error(`split-body test server exited early (${c})`)));
+    });
+    const id = 'split-€-end';
+    const body = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/list' }));
+    const cut = body.indexOf(Buffer.from('€')) + 1; // one byte into the 3-byte character
+    const reply = await new Promise((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port, method: 'POST' }, (res) => {
+        let text = '';
+        res.setEncoding('utf8');
+        res.on('data', (d) => { text += d; });
+        res.on('end', () => resolve(JSON.parse(text)));
+      });
+      req.on('error', reject);
+      req.write(body.subarray(0, cut));
+      req.write(body.subarray(cut));
+      req.end();
+    });
+    assert.equal(reply.id, id);
+  } finally { child.kill(); }
+});
+
 // ── webhook (opt-in ping mode) ────────────────────────────────────
 const WH_KEY_B64 = Buffer.from('super-secret-key-bytes').toString('base64');
 const whEnv = (o) => ({ BEEPERBOX_WEBHOOK_URL: 'https://hooks.example.com/x?token=abc', BEEPERBOX_WEBHOOK_SECRET: 'whsec_' + WH_KEY_B64, ...o });
