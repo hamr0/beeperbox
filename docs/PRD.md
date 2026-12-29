@@ -113,7 +113,7 @@ All three publish to `127.0.0.1` by design. Remote access is a deliberate opt-in
 | `BEEPERBOX_SUPERVISE` / `_SUPERVISE_INTERVAL` / `_SUPERVISE_API_GRACE` | `1` / `10` / `6` | Backend supervision: enable (`0` = old forward-signal-and-wait), seconds between checks, and consecutive API-down checks (after the API has been up once) before recycling beepertexts. The interval and grace fall back to the default when non-numeric or `0`. Supervision is on only when `BEEPERBOX_SUPERVISE` is empty or `1`; any other value, `true` included, turns it off. |
 | `BEEPERBOX_ACCOUNT_CACHE_TTL_MS` | `60000` | TTL on the in-memory accountID → network map that chat normalizers use. Bounds how long a runtime account change (e.g. WhatsApp added via noVNC) can lag before chat verbs show its network label — without this the map was cached for the whole process life and an account-add stayed `network:"unknown"` until a restart. An **empty** `/v1/accounts` (the backend mid-sync after a restart/add) is never cached regardless, so the map self-heals the moment Beeper finishes syncing. Set `0` to disable caching (always read `/v1/accounts` live). |
 | `VNC_PASSWORD` | unset | When set, the noVNC/x11vnc session requires a password (RFB security type *VNC auth*). |
-| `BEEPER_VERSION` / `BEEPER_SHA256` | unset (build args) | Pin & hash-verify an exact Beeper AppImage for a reproducible build; CI always passes the version (for releases the newest gated Beeper, never below `beeper-version.txt`; for `:edge` and PRs the pin), and unset (a manual build without the arg) ⇒ rolling download. |
+| `BEEPER_VERSION` / `BEEPER_SHA256` | unset (build args) | Pin & hash-verify an exact Beeper AppImage for a reproducible build; CI always passes the version (for releases, `:edge` and PRs the newest gated Beeper, never below the floor: `:previous`'s Beeper, or `beeper-version.txt` if that can't be read), and unset (a manual build without the arg) ⇒ rolling download. |
 
 ---
 
@@ -189,7 +189,7 @@ beeperbox is a single-tenant container that holds a credential (`BEEPER_TOKEN`) 
 - **Request body cap** — `MCP_MAX_BODY` (1 MiB) ⇒ `413`, closing an unbounded-buffer memory-exhaustion vector.
 - **VNC password (opt-in)** — `VNC_PASSWORD` switches x11vnc from RFB *None* to *VNC auth*, gating GUI takeover on `:6080`.
 - **Privilege-escalation hardening** — `security_opt: [no-new-privileges:true]`, shrinking the blast radius of Beeper running as root with `--no-sandbox`.
-- **Reproducible/verified builds (opt-in)** — `BEEPER_VERSION` + `BEEPER_SHA256` pin and hash-check the AppImage; `:edge` and PR builds build the version pinned in `beeper-version.txt`; releases build the newest Beeper that passed the gates (never below the pin); `:next` tracks the newest stable; a manual build without `BEEPER_VERSION` uses the rolling download.
+- **Reproducible/verified builds (opt-in)** — `BEEPER_VERSION` + `BEEPER_SHA256` pin and hash-check the AppImage; releases, `:edge` and PR builds build the newest Beeper that passed the gates (never below the floor, see below); `:next` tracks the newest stable; a manual build without `BEEPER_VERSION` uses the rolling download.
 
 **v0.7.0 hardening** — alongside `download_asset` (see CHANGELOG):
 
@@ -198,7 +198,7 @@ beeperbox is a single-tenant container that holds a credential (`BEEPER_TOKEN`) 
 **Load-bearing decisions (do not relitigate without changing this doc):**
 
 - **In-*container* listeners bind `0.0.0.0` on purpose; *lite mode* binds loopback.** A loopback bind inside the container is unreachable through a Docker published port, so the container binds `0.0.0.0` and its defense is the loopback *publish* (+ auth + Host/Origin). **Lite mode has no Docker publish in front of it**, so binding `0.0.0.0` would put the full tool surface on the LAN, reachable unauthenticated by any non-browser client that spoofs the `Host` header past the allowlist (demonstrated, not theoretical). Lite mode therefore binds `127.0.0.1` by default (`MCP_BIND_ADDR`); the container image overrides it to `0.0.0.0` via ENV. The bind is the boundary where there's no publish; the publish is the boundary where there is one.
-- **`:edge` and PR builds build the Beeper version pinned in `beeper-version.txt`; releases build the newest Beeper that passed the gates, never below the pin.** `:next` tracks the newest stable Beeper; once it passes the gates `beeper-next.yml` dispatches `release.yml`, whose `prepare` picks the highest `next-beeper-*` tag when it is >= the pin. No commit or PR is needed to promote; the pin is the floor/fallback. Only a manual build without `--build-arg BEEPER_VERSION` still uses the rolling download.
+- **Releases, `:edge` and PR builds build the newest Beeper that passed the gates, never below the floor.** The floor is the Beeper in the GHCR `:previous` image; `beeper-version.txt` is used only when that can't be read or is unlabelled. `:next` tracks the newest stable Beeper; once it passes the gates `beeper-next.yml` dispatches `release.yml`, whose `prepare` picks the highest `next-beeper-*` tag when it is >= the floor. No commit or PR is needed to promote. Only a manual build without `--build-arg BEEPER_VERSION` still uses the rolling download.
 
 **Accepted residuals (documented, auditable, not bugs):**
 
@@ -218,9 +218,9 @@ beeperbox is a single-tenant container that holds a credential (`BEEPER_TOKEN`) 
 |---|---|
 | `:X.Y.Z` | exact release (rebuilt by weekly cron only while it's the newest — *not* immutable; pin a `@sha256:` digest for bit-exact) |
 | `:X.Y` / `:X` | rolling within a minor / major (`:0` today) |
-| `:latest` | newest gated release; rebuilt weekly on the newest Beeper that passed the gates (the highest `next-beeper-*` tag), never below `beeper-version.txt` (read from the release ref) |
+| `:latest` | newest gated release; rebuilt weekly on the newest Beeper that passed the gates (the highest `next-beeper-*` tag), never below `:previous`'s Beeper (fallback: `beeper-version.txt` from the release ref) |
 | `:previous` | the prior `:latest`, rolled only when the code or Beeper version changed — instant rollback of beeperbox via `BEEPERBOX_IMAGE_TAG=previous` (not of Beeper's data: a newer Beeper upgrades the volume's database; back it up first, see README) |
-| `:edge` | every push to `master` (at the pinned Beeper); **ungated, may break** |
+| `:edge` | every push to `master` (at the newest Beeper that passed the gates); **ungated, may break** |
 | `:next` / `:next-beeper-<ver>` | master built with the newest stable Beeper, published only after the amd64 + arm64 gates pass (`beeper-next.yml`), which then dispatches a release that promotes that Beeper to `:latest` |
 
 **CI-gated releases with rollback (safe rolling releases).** The release pipeline is `prepare → verify → publish`:
