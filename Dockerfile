@@ -118,7 +118,9 @@ RUN chmod +x /entrypoint.sh
 # Probe through the socat forwarder so both the API and the forwarder are
 # exercised — same path external clients use. A socat crash or a Beeper API
 # crash both fail the probe. Start period gives Beeper + Matrix sync time.
+# curl ends itself just before --timeout: docker gives up on a probe but leaves
+# its process running, so hung ones would pile up.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=90s --retries=3 \
-    CMD curl -sf http://127.0.0.1:23380/v1/info > /dev/null || exit 1
+    CMD curl -sf --max-time 9 http://127.0.0.1:23380/v1/info > /dev/null || exit 1
 
 ENTRYPOINT ["/entrypoint.sh"]
