@@ -138,6 +138,9 @@ jobs:
       - name: First-paint gate
         run: bash scripts/first-paint-check.sh beeperbox:candidate
 
+      - name: Supervision gate
+        run: bash scripts/supervision-check.sh beeperbox:candidate
+
       - name: Install Xvfb + x11vnc
         run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb x11vnc
 

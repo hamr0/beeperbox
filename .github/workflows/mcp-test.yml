@@ -6,9 +6,10 @@ name: mcp-test
 # shared scripts/mcp-guard-check.sh — the same script release.yml uses as its
 # publish gate, so the PR test and the release gate can't drift. It also runs
 # the shared scripts/first-paint-check.sh (fresh profile -> Beeper's login
-# window actually renders), the same script release.yml uses. The image is built
-# with the same Beeper version releases use: the newest promoted one, with
-# the :previous image's Beeper as the floor (fallback beeper-version.txt).
+# window actually renders), the same script release.yml uses, then
+# scripts/supervision-check.sh (killed MCP and hung Beeper are recovered). The
+# image is built with the same Beeper version releases use: the newest promoted
+# one, with the :previous image's Beeper as the floor (fallback beeper-version.txt).
 #
 # Triggers: workflow_dispatch (on demand) + pull_request on the files that
 # affect the built image or the check itself.
@@ -26,6 +27,7 @@ on:
       - '.github/workflows/release.yml'
       - 'scripts/asset-serve-check.js'
       - 'scripts/first-paint-check.sh'
+      - 'scripts/supervision-check.sh'
       - 'scripts/vnc-paint-probe.py'
       - 'scripts/rfb.py'
       - 'beeper-version.txt'
@@ -107,3 +109,6 @@ jobs:
 
       - name: First-paint gate (fresh profile -> login screen renders)
         run: bash scripts/first-paint-check.sh beeperbox:mcp-test
+
+      - name: Supervision gate (killed MCP and hung Beeper recover)
+        run: bash scripts/supervision-check.sh beeperbox:mcp-test
